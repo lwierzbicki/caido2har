@@ -1,0 +1,26 @@
+[
+  {
+    "id": "entry-1",
+    "host": "api.example.com",
+    "path": "/api/users",
+    "port": 443,
+    "is_tls": true,
+    "created_at": "2024-06-01T12:00:00Z",
+    "raw": "R0VUIC9hcGkvdXNlcnM/cGFnZT0xIEhUVFAvMS4xDQpIb3N0OiBhcGkuZXhhbXBsZS5jb20NCkNvb2tpZTogc2Vzc2lvbj10b2sxMjMNCkFjY2VwdDogYXBwbGljYXRpb24vanNvbg0KDQo=",
+    "response": {
+      "raw": "SFRUUC8xLjEgMjAwIE9LDQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL2pzb24NClNldC1Db29raWU6IHJlZnJlc2g9YWJjOyBQYXRoPS87IEh0dHBPbmx5DQoNClt7ImlkIjoxLCJuYW1lIjoiQWxpY2UifV0="
+    }
+  },
+  {
+    "id": "entry-2",
+    "host": "api.example.com",
+    "path": "/api/login",
+    "port": 443,
+    "is_tls": true,
+    "created_at": "2024-06-01T12:00:01Z",
+    "raw": "UE9TVCAvYXBpL2xvZ2luIEhUVFAvMS4xDQpIb3N0OiBhcGkuZXhhbXBsZS5jb20NCkNvbnRlbnQtVHlwZTogYXBwbGljYXRpb24veC13d3ctZm9ybS11cmxlbmNvZGVkDQoNCnVzZXI9YWxpY2UmcGFzcz1zZWNyZXQ=",
+    "response": {
+      "raw": "SFRUUC8xLjEgNDA0IE5vdCBGb3VuZA0KQ29udGVudC1UeXBlOiB0ZXh0L3BsYWluDQoNCk5vdCBmb3VuZA=="
+    }
+  }
+]
