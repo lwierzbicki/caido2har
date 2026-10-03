@@ -1,9 +1,12 @@
 import base64
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
+import click
 import pytest
+from click.testing import CliRunner
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from caido2har import (
@@ -11,6 +14,8 @@ from caido2har import (
     parse_raw_request,
     parse_raw_response,
     caido_to_har,
+    cli,
+    _split_head_body,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -74,6 +79,11 @@ class TestDecodeCaidoRaw:
         raw = b64(b"GET / HTTP/1.1\r\nHost: x.com\r\n\r\n")
         spaced = " ".join(raw[i:i + 4] for i in range(0, len(raw), 4))
         assert decode_caido_raw(spaced) == b"GET / HTTP/1.1\r\nHost: x.com\r\n\r\n"
+
+    def test_corrupted_char_rejected_not_silently_decoded(self):
+        # Lenient b64decode would silently drop the '!' and decode wrong bytes
+        with pytest.raises(ValueError):
+            decode_caido_raw("R0VUIC8gSFRUUC8xLjE!NCkhvc3Q6IHgNCg0K")
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +175,84 @@ class TestParseRawRequest:
         assert req["method"] == "GET"
         assert req["httpVersion"] == "HTTP/1.1"
 
+    # Absolute-form / authority-form request lines
+    def test_absolute_form_request_line_used_as_is(self):
+        raw = b"GET http://example.com/x?a=1 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        req = parse_raw_request(b64(raw), "example.com", True, 443, "/x")
+        assert req["url"] == "http://example.com/x?a=1"
+        assert {d["name"]: d["value"] for d in req["queryString"]} == {"a": "1"}
+
+    def test_connect_authority_form(self):
+        raw = b"CONNECT example.com:8443 HTTP/1.1\r\nHost: example.com:8443\r\n\r\n"
+        req = parse_raw_request(b64(raw), "example.com", True, 8443, "/")
+        assert req["url"] == "https://example.com:8443/"
+
+    # Host-header port must not produce a double :port in the URL
+    def test_host_header_with_port_no_double_port(self):
+        raw = b"GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n"
+        req = parse_raw_request(b64(raw), None, False, 8080, "/")
+        assert req["url"] == "http://example.com:8080/"
+
+    def test_host_header_ipv6_brackets_normalized(self):
+        raw = b"GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n"
+        req = parse_raw_request(b64(raw), None, False, 8080, "/")
+        assert req["url"] == "http://[::1]:8080/"
+
+    # IPv6 host field gets bracketed in the URL
+    def test_ipv6_host_bracketed_with_port(self):
+        req = parse_raw_request(b64(REQ_BYTES), "::1", True, 8443, "/")
+        assert req["url"].startswith("https://[::1]:8443/")
+
+    def test_ipv6_host_default_port_no_suffix(self):
+        req = parse_raw_request(b64(REQ_BYTES), "::1", False, 80, "/")
+        assert req["url"].startswith("http://[::1]/")
+        assert "[::1]:" not in req["url"]
+
+    # Defensive port shapes
+    def test_port_string_coerced(self):
+        req = parse_raw_request(b64(REQ_BYTES), "example.com", True, "443", "/")
+        assert req["url"].startswith("https://example.com/")
+        assert ":443" not in req["url"]
+
+    def test_port_none_gets_scheme_default(self):
+        req = parse_raw_request(b64(REQ_BYTES), "example.com", True, None, "/")
+        assert ":None" not in req["url"]
+        assert req["url"].startswith("https://example.com/")
+
+    # Blank query params are kept in queryString
+    def test_blank_query_params_kept(self):
+        raw = b"GET /x?flag&a=1 HTTP/1.1\r\nHost: x.com\r\n\r\n"
+        req = parse_raw_request(b64(raw), "x.com", True, 443, "/x")
+        qs = [(d["name"], d["value"]) for d in req["queryString"]]
+        assert qs == [("flag", ""), ("a", "1")]
+
+    # obs-fold header continuation joined, not dropped (RFC 7230 §3.2.4)
+    def test_obs_fold_header_continuation_joined(self):
+        raw = b"GET / HTTP/1.1\r\nHost: x\r\nX-Long: part1\r\n part2\r\n\r\n"
+        req = parse_raw_request(b64(raw), "x", True, 443, "/")
+        assert {"name": "X-Long", "value": "part1 part2"} in req["headers"]
+
+    # Chunked request bodies are de-chunked
+    def test_chunked_request_body_dechunked(self):
+        raw = (
+            b"POST / HTTP/1.1\r\nHost: x\r\n"
+            b"Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"5\r\nhello\r\n0\r\n\r\n"
+        )
+        req = parse_raw_request(b64(raw), "x", True, 443, "/")
+        assert req["postData"]["text"] == "hello"
+        assert req["bodySize"] == 5
+
+    # Body that is not valid chunked framing must stay untouched
+    def test_chunked_header_plain_body_untouched(self):
+        raw = (
+            b"POST / HTTP/1.1\r\nHost: x\r\n"
+            b"Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"hello plain world"
+        )
+        req = parse_raw_request(b64(raw), "x", True, 443, "/")
+        assert req["postData"]["text"] == "hello plain world"
+
 
 # ---------------------------------------------------------------------------
 # parse_raw_response
@@ -216,14 +304,50 @@ class TestParseRawResponse:
         assert resp["bodySize"] == 0
         assert resp["content"]["text"] == ""
 
-    def test_non_utf8_body_replace_path(self):
-        # Binary body must not crash; replacement chars are used instead
+    def test_non_utf8_body_base64_encoded(self):
+        # HAR 1.2: binary payloads are stored base64 with content.encoding
         body = b"\xff\xfe\x00binary\x01\x02"
         raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n" + body
         resp = parse_raw_response(b64(raw))
-        assert resp["content"]["mimeType"] == "application/octet-stream"
+        assert resp["content"]["encoding"] == "base64"
+        assert base64.b64decode(resp["content"]["text"]) == body
         assert resp["bodySize"] == len(body)
-        assert isinstance(resp["content"]["text"], str)
+        assert resp["content"]["size"] == len(body)
+        assert resp["content"]["mimeType"] == "application/octet-stream"
+
+    def test_utf8_body_has_no_encoding_field(self):
+        resp = parse_raw_response(b64(RESP_BYTES))
+        assert "encoding" not in resp["content"]
+        assert resp["content"]["text"] == "<html>hello</html>"
+
+    def test_redirect_url_from_location_header(self):
+        raw = b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"
+        resp = parse_raw_response(b64(raw))
+        assert resp["redirectURL"] == "/next"
+
+    def test_redirect_url_empty_without_location(self):
+        resp = parse_raw_response(b64(RESP_BYTES))
+        assert resp["redirectURL"] == ""
+
+    def test_chunked_response_body_dechunked(self):
+        body = b"Wikipedia in\r\n\r\nchunks."
+        raw = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            b"4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\n\r\n"
+        )
+        resp = parse_raw_response(b64(raw))
+        assert resp["content"]["text"] == body.decode("utf-8")
+        assert resp["bodySize"] == len(body)
+        assert resp["content"]["size"] == len(body)
+
+    def test_chunked_trailers_accepted(self):
+        raw = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"3\r\nabc\r\n0\r\nX-Trailer: v\r\n\r\n"
+        )
+        resp = parse_raw_response(b64(raw))
+        assert resp["content"]["text"] == "abc"
 
     def test_crlf_body_preserved_as_bytes(self):
         # Body containing \r\n must not lose bytes due to line-joining
@@ -341,3 +465,216 @@ class TestCaidoToHar:
         caido_to_har(inp, out)
         actual = json.loads(out.read_text())
         assert actual == expected
+
+
+# ---------------------------------------------------------------------------
+# Official Caido export fixture (downloaded from Caido documentation:
+# https://caido.io/docs/guides/exports_requests)
+#
+# Real exports differ from the synthetic fixture: created_at is epoch-ms int,
+# id is int, and response carries status_code/created_at instead of duration.
+# ---------------------------------------------------------------------------
+
+REQUIRED_ENTRY_KEYS = {"startedDateTime", "time", "request", "response", "cache", "timings"}
+REQUIRED_REQUEST_KEYS = {"method", "url", "httpVersion", "cookies", "headers", "queryString", "headersSize", "bodySize"}
+REQUIRED_RESPONSE_KEYS = {"status", "statusText", "httpVersion", "cookies", "headers", "content", "redirectURL", "headersSize", "bodySize"}
+
+
+class TestOfficialCaidoExport:
+    def _convert(self, tmp_path):
+        inp = FIXTURES / "caido_official_export.json"
+        out = tmp_path / "out.har"
+        caido_to_har(inp, out)
+        return json.loads(out.read_text())
+
+    def test_all_entries_converted(self, tmp_path):
+        har = self._convert(tmp_path)
+        assert len(har["log"]["entries"]) == 3
+
+    def test_started_datetime_iso8601_from_epoch_ms(self, tmp_path):
+        # created_at 1755348935446 is epoch milliseconds; HAR requires ISO 8601
+        har = self._convert(tmp_path)
+        assert har["log"]["entries"][0]["startedDateTime"] == "2025-08-16T12:55:35.446Z"
+
+    def test_all_started_datetimes_iso_strings(self, tmp_path):
+        har = self._convert(tmp_path)
+        for entry in har["log"]["entries"]:
+            assert isinstance(entry["startedDateTime"], str)
+            datetime.fromisoformat(entry["startedDateTime"].replace("Z", "+00:00"))
+
+    def test_timings_wait_from_created_at_delta(self, tmp_path):
+        # Real exports have no response.duration; wait should come from
+        # response.created_at - request created_at (epoch ms delta).
+        har = self._convert(tmp_path)
+        waits = [e["timings"]["wait"] for e in har["log"]["entries"]]
+        assert waits == [132, 138, 305]
+        assert all(e["time"] == e["timings"]["wait"] for e in har["log"]["entries"])
+
+    def test_entry_struct_har_12_required_fields(self, tmp_path):
+        har = self._convert(tmp_path)
+        for entry in har["log"]["entries"]:
+            assert REQUIRED_ENTRY_KEYS <= set(entry)
+            assert REQUIRED_REQUEST_KEYS <= set(entry["request"])
+            assert REQUIRED_RESPONSE_KEYS <= set(entry["response"])
+            assert {"size", "mimeType", "text"} <= set(entry["response"]["content"])
+
+    def test_urls_methods_statuses(self, tmp_path):
+        har = self._convert(tmp_path)
+        entries = har["log"]["entries"]
+        assert entries[0]["request"]["url"] == "https://www.example.com/"
+        assert entries[1]["request"]["url"] == "https://www.example.com/favicon.ico"
+        assert entries[2]["request"]["url"] == "https://www.example.com/path"
+        assert [e["request"]["method"] for e in entries] == ["GET", "GET", "GET"]
+        assert [e["response"]["status"] for e in entries] == [200, 404, 404]
+        assert entries[0]["response"]["statusText"] == "OK"
+        assert entries[1]["response"]["statusText"] == "Not Found"
+
+    def test_header_parsing_from_real_raw(self, tmp_path):
+        har = self._convert(tmp_path)
+        req_headers = {h["name"].lower(): h["value"] for h in har["log"]["entries"][0]["request"]["headers"]}
+        assert req_headers["host"] == "www.example.com"
+        assert "user-agent" in req_headers
+        resp_headers = {h["name"].lower(): h["value"] for h in har["log"]["entries"][0]["response"]["headers"]}
+        assert resp_headers["content-type"] == "text/html"
+        assert har["log"]["entries"][0]["response"]["content"]["mimeType"] == "text/html"
+
+
+# ---------------------------------------------------------------------------
+# _split_head_body — first boundary wins regardless of separator form
+# ---------------------------------------------------------------------------
+
+class TestSplitHeadBody:
+    def test_lf_headers_crlf_in_body_first_boundary_wins(self):
+        data = b"GET / HTTP/1.1\nHost: x\n\nBODY\r\n\r\nMORE"
+        head, body = _split_head_body(data)
+        assert head == b"GET / HTTP/1.1\nHost: x"
+        assert body == b"BODY\r\n\r\nMORE"
+
+    def test_crlf_headers_still_split_at_crlf_crlf(self):
+        data = b"GET / HTTP/1.1\r\nHost: x\r\n\r\nBODY\n\nMORE"
+        head, body = _split_head_body(data)
+        assert head == b"GET / HTTP/1.1\r\nHost: x"
+        assert body == b"BODY\n\nMORE"
+
+    def test_no_boundary_all_head(self):
+        assert _split_head_body(b"GET / HTTP/1.1\r\nHost: x") == (
+            b"GET / HTTP/1.1\r\nHost: x",
+            b"",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Input robustness — wrapped roots, malformed input, non-object entries
+# ---------------------------------------------------------------------------
+
+class TestInputRobustness:
+    def _entry(self):
+        return {
+            "id": "r1",
+            "host": "example.com",
+            "path": "/",
+            "port": 443,
+            "is_tls": True,
+            "created_at": "2024-01-01T00:00:00Z",
+            "raw": b64(REQ_BYTES),
+            "response": {"raw": b64(RESP_BYTES)},
+        }
+
+    def _run(self, tmp_path, payload):
+        inp = tmp_path / "in.json"
+        out = tmp_path / "out.har"
+        inp.write_text(payload if isinstance(payload, str) else json.dumps(payload))
+        caido_to_har(inp, out)
+        return json.loads(out.read_text())
+
+    def test_graphql_style_root_unwrapped(self, tmp_path):
+        har = self._run(tmp_path, {"data": {"requests": {"nodes": [self._entry()]}}})
+        assert len(har["log"]["entries"]) == 1
+
+    def test_data_wrapper_root_unwrapped(self, tmp_path):
+        har = self._run(tmp_path, {"data": [self._entry()]})
+        assert len(har["log"]["entries"]) == 1
+
+    def test_non_list_root_raises_clean_error(self, tmp_path):
+        with pytest.raises(click.ClickException, match="not a Caido export"):
+            self._run(tmp_path, {"foo": "bar"})
+
+    def test_scalar_root_raises_clean_error(self, tmp_path):
+        with pytest.raises(click.ClickException, match="not a Caido export"):
+            self._run(tmp_path, '"just a string"')
+
+    def test_invalid_json_raises_clean_error(self, tmp_path):
+        with pytest.raises(click.ClickException, match="not valid JSON"):
+            self._run(tmp_path, "this is not json")
+
+    def test_non_object_entries_skipped(self, tmp_path, capsys):
+        har = self._run(tmp_path, [self._entry(), "garbage", 42])
+        assert len(har["log"]["entries"]) == 1
+        assert "WARN" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# CLI — exit codes (--strict) and clean error surface
+# ---------------------------------------------------------------------------
+
+class TestCli:
+    def _write_input(self, tmp_path, entries):
+        inp = tmp_path / "in.json"
+        inp.write_text(json.dumps(entries))
+        return inp
+
+    def _entries_with_one_bad(self):
+        good = {
+            "id": "g1",
+            "host": "example.com",
+            "path": "/",
+            "port": 443,
+            "is_tls": True,
+            "created_at": "2024-01-01T00:00:00Z",
+            "raw": b64(REQ_BYTES),
+            "response": {"raw": b64(RESP_BYTES)},
+        }
+        bad = dict(good, id="b1", raw="!!!not-base64!!!")
+        return [good, bad]
+
+    def test_strict_flag_nonzero_exit_when_skipped(self, tmp_path):
+        inp = self._write_input(tmp_path, self._entries_with_one_bad())
+        result = CliRunner().invoke(
+            cli, ["-i", str(inp), "-o", str(tmp_path / "out.har"), "--strict"]
+        )
+        assert result.exit_code == 2
+
+    def test_default_exit_zero_when_skipped(self, tmp_path):
+        inp = self._write_input(tmp_path, self._entries_with_one_bad())
+        result = CliRunner().invoke(
+            cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")]
+        )
+        assert result.exit_code == 0
+        assert "Skipped 1" in result.output
+
+    def test_strict_flag_zero_exit_when_all_converted(self, tmp_path):
+        entries = self._entries_with_one_bad()[:1]
+        inp = self._write_input(tmp_path, entries)
+        result = CliRunner().invoke(
+            cli, ["-i", str(inp), "-o", str(tmp_path / "out.har"), "--strict"]
+        )
+        assert result.exit_code == 0
+
+    def test_non_array_input_clean_cli_error(self, tmp_path):
+        inp = tmp_path / "in.json"
+        inp.write_text('{"foo": "bar"}')
+        result = CliRunner().invoke(
+            cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")]
+        )
+        assert result.exit_code == 1
+        assert "Error" in result.output
+        assert "not a Caido export" in result.output
+
+    def test_invalid_json_input_clean_cli_error(self, tmp_path):
+        inp = tmp_path / "in.json"
+        inp.write_text("not json")
+        result = CliRunner().invoke(
+            cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")]
+        )
+        assert result.exit_code == 1
+        assert "not valid JSON" in result.output

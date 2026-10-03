@@ -1,13 +1,32 @@
 #!/usr/bin/env python3
 import json
+import re
+import sys
 import base64
 import binascii
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qsl
 
 import click
 
-__version__ = "0.3"
+__version__ = "0.4"
+
+
+def _to_iso_datetime(value):
+    """Coerce Caido's created_at into an ISO 8601 string for HAR.
+
+    Caido exports timestamps as epoch milliseconds (int); older exports
+    and hand-made files may carry ISO strings. Returns the epoch default
+    for missing values (HAR requires a date string).
+    """
+    if value is None:
+        return "1970-01-01T00:00:00Z"
+    if isinstance(value, (int, float)):
+        seconds = value / 1000 if value > 1e12 else value
+        dt = datetime.fromtimestamp(seconds, tz=timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+    return str(value)
 
 
 def decode_caido_raw(raw: str) -> bytes:
@@ -16,8 +35,8 @@ def decode_caido_raw(raw: str) -> bytes:
         raise ValueError("Empty raw data")
     compact = "".join(raw.split())
     try:
-        data = base64.b64decode(compact)
-    except binascii.Error as e:
+        data = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as e:
         raise ValueError(f"Failed to base64-decode raw data: {e}")
     if not data.strip():
         raise ValueError("Decoded raw data is empty")
@@ -25,12 +44,23 @@ def decode_caido_raw(raw: str) -> bytes:
 
 
 def _split_head_body(data: bytes):
-    """Split raw HTTP bytes into (header_section_bytes, body_bytes)."""
-    for sep in (b"\r\n\r\n", b"\n\n"):
-        idx = data.find(sep)
-        if idx != -1:
-            return data[:idx], data[idx + len(sep):]
-    return data, b""
+    """Split raw HTTP bytes into (header_section_bytes, body_bytes).
+
+    The first boundary wins regardless of separator form, so a body that
+    contains a different separator than its header section is not split
+    at the wrong offset.
+    """
+    boundaries = []
+    crlf_idx = data.find(b"\r\n\r\n")
+    if crlf_idx != -1:
+        boundaries.append((crlf_idx, 4))
+    lf_idx = data.find(b"\n\n")
+    if lf_idx != -1:
+        boundaries.append((lf_idx, 2))
+    if not boundaries:
+        return data, b""
+    idx, size = min(boundaries)
+    return data[:idx], data[idx + size:]
 
 
 def _first_line(header_section: bytes) -> str:
@@ -44,6 +74,10 @@ def _parse_header_lines(header_section: bytes) -> list:
     headers = []
     for line in header_section.split(sep)[1:]:
         line_str = line.decode("utf-8", errors="replace")
+        if line_str[:1] in (" ", "\t") and headers:
+            # obs-fold continuation (RFC 7230 §3.2.4): join to previous value
+            headers[-1]["value"] = (headers[-1]["value"] + " " + line_str.strip()).strip()
+            continue
         if ":" not in line_str:
             continue
         k, v = line_str.split(":", 1)
@@ -51,11 +85,14 @@ def _parse_header_lines(header_section: bytes) -> list:
     return headers
 
 
+def _get_header(headers: list, name: str) -> str:
+    """First value of a header by case-insensitive name, '' when absent."""
+    lname = name.lower()
+    return next((h["value"] for h in headers if h["name"].lower() == lname), "")
+
+
 def _get_mime_type(headers: list) -> str:
-    for h in headers:
-        if h["name"].lower() == "content-type":
-            return h["value"].split(";")[0].strip()
-    return ""
+    return _get_header(headers, "content-type").split(";")[0].strip()
 
 
 def _parse_request_cookies(headers: list) -> list:
@@ -103,6 +140,66 @@ def _parse_response_cookies(headers: list) -> list:
     return cookies
 
 
+def _host_only(value: str) -> str:
+    """Bare host from a Host header value or authority (drops ':port')."""
+    v = (value or "").strip()
+    if v.startswith("["):  # bracketed IPv6: [::1] or [::1]:8080
+        end = v.find("]")
+        return v[1:end] if end != -1 else v
+    if v.count(":") == 1:  # host:port
+        return v.rsplit(":", 1)[0]
+    return v  # bare host or raw (unbracketed) IPv6
+
+
+def _build_url(scheme: str, host: str, port: int, url_path: str) -> str:
+    """scheme://host[:port]/path — brackets IPv6 hosts, hides default ports."""
+    host_part = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    if not url_path.startswith(("/", "?", "#")):
+        url_path = "/" + url_path
+    default_port = 443 if scheme == "https" else 80
+    if port == default_port:
+        return f"{scheme}://{host_part}{url_path}"
+    return f"{scheme}://{host_part}:{port}{url_path}"
+
+
+_CHUNK_SIZE_RE = re.compile(rb"([0-9a-fA-F]+)(;[^\r\n]*)?\r\n")
+
+
+def _dechunk_body(body: bytes):
+    """Strictly decode chunked transfer framing (RFC 7230 §4.1).
+
+    Returns the decoded body, or None when the bytes are not valid chunked
+    framing — the caller then keeps the body untouched.
+    """
+    out = bytearray()
+    rest = body
+    while True:
+        m = _CHUNK_SIZE_RE.match(rest)
+        if not m:
+            return None
+        size = int(m.group(1), 16)
+        rest = rest[m.end():]
+        if size == 0:
+            # final CRLF, optional trailer section, or (lenient) nothing left
+            if rest in (b"", b"\r\n") or rest.endswith(b"\r\n\r\n"):
+                return bytes(out)
+            return None
+        if len(rest) < size + 2 or rest[size:size + 2] != b"\r\n":
+            return None
+        out += rest[:size]
+        rest = rest[size + 2:]
+
+
+def _maybe_dechunk(body_bytes: bytes, headers: list) -> bytes:
+    """De-chunk the body when Transfer-Encoding says chunked AND the bytes
+    actually carry valid chunked framing (stays untouched otherwise)."""
+    if "chunked" in _get_header(headers, "transfer-encoding").lower():
+        decoded = _dechunk_body(body_bytes)
+        if decoded is not None:
+            return decoded
+    return body_bytes
+
+
 def parse_raw_request(raw, host, is_tls, port, path):
     data = decode_caido_raw(raw)
     head_bytes, body_bytes = _split_head_body(data)
@@ -118,23 +215,33 @@ def parse_raw_request(raw, host, is_tls, port, path):
 
     headers = _parse_header_lines(head_bytes)
 
-    if not host:
-        host = next(
-            (h["value"] for h in headers if h["name"].lower() == "host"),
-            "localhost",
-        )
-
     scheme = "https" if is_tls else "http"
-    # Prefer _path from the request line (carries query string); fall back to
-    # Caido's path field or "/" only for wildcard requests (OPTIONS *).
-    url_path = _path if _path and _path != "*" else (path or "/")
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        port = 443 if is_tls else 80
 
-    if (is_tls and port == 443) or (not is_tls and port == 80):
-        url = f"{scheme}://{host}{url_path}"
+    if not host:
+        host = _host_only(_get_header(headers, "host") or "localhost")
+
+    if _path.startswith(("http://", "https://")):
+        # Absolute-form request line (RFC 7230 §5.3.2): the URI is the URL.
+        url = _path
+    elif method == "CONNECT":
+        # Authority-form (§5.3.3): the request line carries host:port.
+        url = _build_url(scheme, _host_only(_path), port, "/")
     else:
-        url = f"{scheme}://{host}:{port}{url_path}"
+        # Prefer _path from the request line (carries query string); fall
+        # back to Caido's path field or "/" only for wildcard requests.
+        url_path = _path if _path and _path != "*" else (path or "/")
+        url = _build_url(scheme, host, port, url_path)
 
-    query = [{"name": k, "value": v} for k, v in parse_qsl(urlsplit(url).query)]
+    body_bytes = _maybe_dechunk(body_bytes, headers)
+
+    query = [
+        {"name": k, "value": v}
+        for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True)
+    ]
     body_size = len(body_bytes)
     body_text = body_bytes.decode("utf-8", errors="replace") if body_bytes else ""
     mime_type = _get_mime_type(headers)
@@ -177,8 +284,23 @@ def parse_raw_response(raw):
     headers = _parse_header_lines(head_bytes)
     cookies = _parse_response_cookies(headers)
     mime_type = _get_mime_type(headers)
+    redirect_url = _get_header(headers, "location")
+
+    body_bytes = _maybe_dechunk(body_bytes, headers)
     body_size = len(body_bytes)
-    body_text = body_bytes.decode("utf-8", errors="replace") if body_bytes else ""
+
+    content = {
+        "size": body_size,
+        "mimeType": mime_type,
+        "text": "",
+    }
+    if body_bytes:
+        try:
+            content["text"] = body_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            # HAR 1.2: binary payloads are base64 with content.encoding set
+            content["text"] = base64.b64encode(body_bytes).decode("ascii")
+            content["encoding"] = "base64"
 
     return {
         "status": status,
@@ -186,12 +308,8 @@ def parse_raw_response(raw):
         "httpVersion": http_version,
         "cookies": cookies,
         "headers": headers,
-        "content": {
-            "size": body_size,
-            "mimeType": mime_type,
-            "text": body_text,
-        },
-        "redirectURL": "",
+        "content": content,
+        "redirectURL": redirect_url,
         "headersSize": -1,
         "bodySize": body_size,
     }
@@ -207,20 +325,57 @@ def get_entry_id(item, idx):
     )
 
 
+def _unwrap_export(data):
+    """Peel common container shapes (raw GraphQL responses etc.) down to
+    the entry list: {"data": {"requests": {"nodes": [...]}}} -> [...]."""
+    for _ in range(4):
+        if not isinstance(data, dict):
+            break
+        for key in ("data", "requests", "nodes"):
+            value = data.get(key)
+            if isinstance(value, (list, dict)):
+                data = value
+                break
+        else:
+            break
+    return data
+
+
 def caido_to_har(input_path: Path, output_path: Path):
-    with input_path.open("r", encoding="utf-8") as f:
-        caido_data = json.load(f)
+    try:
+        with input_path.open("r", encoding="utf-8") as f:
+            caido_data = json.load(f)
+    except UnicodeDecodeError as e:
+        raise click.ClickException(f"Input is not valid UTF-8 text: {e}") from e
+    except json.JSONDecodeError as e:
+        raise click.ClickException(f"Input is not valid JSON: {e}") from e
+
+    caido_data = _unwrap_export(caido_data)
+    if not isinstance(caido_data, list):
+        raise click.ClickException(
+            "Input is not a Caido export: expected a JSON array of entries "
+            f"(got {type(caido_data).__name__})."
+        )
 
     entries = []
     skipped_missing = 0
     skipped_error = 0
 
     for idx, item in enumerate(caido_data):
+        if not isinstance(item, dict):
+            click.echo(f"[WARN] Skipping entry {idx}: not an object", err=True)
+            skipped_error += 1
+            continue
+
         host = item.get("host")
         path = item.get("path") or "/"
         is_tls = item.get("is_tls", True)
-        port = item.get("port", 443 if is_tls else 80)
-        started = item.get("created_at")
+        try:
+            port = int(item.get("port") or (443 if is_tls else 80))
+        except (TypeError, ValueError):
+            port = 443 if is_tls else 80
+        started = _to_iso_datetime(item.get("created_at"))
+        req_created_at = item.get("created_at")
 
         raw_req = item.get("raw", "")
         resp = item.get("response", {}) or {}
@@ -233,6 +388,15 @@ def caido_to_har(input_path: Path, output_path: Path):
             or resp.get("time_ms")
             or 0
         )
+
+        # Official Caido exports carry no duration; the request/response
+        # created_at pair (epoch ms) yields the same measurement.
+        if not duration_ms and isinstance(req_created_at, (int, float)):
+            resp_created_at = resp.get("created_at")
+            if isinstance(resp_created_at, (int, float)):
+                delta = resp_created_at - req_created_at
+                if delta > 0:
+                    duration_ms = delta
 
         entry_id = get_entry_id(item, idx)
 
@@ -299,6 +463,12 @@ def caido_to_har(input_path: Path, output_path: Path):
             f"(missing raw={skipped_missing}, parse errors={skipped_error})"
         )
 
+    return {
+        "written": len(entries),
+        "skipped_missing": skipped_missing,
+        "skipped_error": skipped_error,
+    }
+
 
 @click.command()
 @click.option(
@@ -317,9 +487,17 @@ def caido_to_har(input_path: Path, output_path: Path):
     required=True,
     help="Path to HAR file to write (output).",
 )
-def cli(input_path: Path, output_path: Path):
+@click.option(
+    "--strict",
+    "strict",
+    is_flag=True,
+    help="Exit with code 2 if any entries were skipped.",
+)
+def cli(input_path: Path, output_path: Path, strict):
     """Convert Caido JSON export to HAR file."""
-    caido_to_har(input_path, output_path)
+    summary = caido_to_har(input_path, output_path)
+    if strict and summary["skipped_missing"] + summary["skipped_error"] > 0:
+        sys.exit(2)
 
 
 if __name__ == "__main__":

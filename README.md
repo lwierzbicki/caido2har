@@ -32,31 +32,48 @@ python caido2har.py -i export.json -o output.har
 |------|-------------|
 | `-i / --input` | Path to Caido JSON export |
 | `-o / --output` | Path to write the HAR file |
+| `--strict` | Exit with code 2 if any entries were skipped |
 
 Entries with missing or unparseable request/response blobs are skipped with a
 warning on stderr; all other entries are written normally.
 
 ## Caido export format
 
-Caido exports a JSON array. Each object contains base64-encoded raw HTTP traffic:
+Caido exports a JSON array ("Export all / current rows" → "As JSON" from a
+traffic table). Each object contains base64-encoded raw HTTP traffic
+([official format reference](https://caido.io/docs/guides/exports_requests)):
 
 ```json
 [
   {
-    "id": "abc123",
-    "host": "example.com",
+    "id": 1,
+    "host": "www.example.com",
+    "method": "GET",
+    "path": "/",
+    "query": "",
     "port": 443,
     "is_tls": true,
-    "path": "/api/users",
-    "created_at": "2024-06-01T12:00:00Z",
     "raw": "<base64 HTTP request>",
+    "source": "intercept",
+    "created_at": 1755348935446,
     "response": {
+      "id": 1489,
+      "status_code": 200,
       "raw": "<base64 HTTP response>",
-      "duration": 42
+      "created_at": 1755348935578
     }
   }
 ]
 ```
+
+Notes:
+
+- `created_at` is epoch **milliseconds** (converted to HAR's ISO 8601
+  `startedDateTime`)
+- The official export has no `response.duration`; `timings.wait` is computed
+  from the request/response `created_at` delta. Exports that do carry a
+  `duration`/`time`/`time_ms` field use it directly.
+- Hand-made files using ISO 8601 `created_at` strings still work
 
 The resulting HAR can be loaded into browser DevTools, processed with `jq`, or
 piped into a HAR extractor such as
@@ -66,18 +83,30 @@ disk.
 ## Features
 
 - Handles both `\r\n` and `\n` line endings
-- Decodes base64-encoded request/response blobs
+- Decodes base64-encoded request/response blobs (strict validation — corrupt
+  blobs are skipped with a warning, never silently mangled)
 - Reconstructs the URL from scheme/TLS, host, and the request-line path (query
-  string preserved without duplication)
+  string preserved without duplication); absolute-form request lines
+  (`GET http://host/x`) and CONNECT authority-form are used as-is
+- Normalizes `Host` header ports and IPv6 hosts (no `:8080:8080` or
+  unbracketed `::1` in URLs)
 - Parses `Cookie:` headers into `request.cookies` and `Set-Cookie:` headers into
   `response.cookies` (`path`/`domain`/`expires`/`httpOnly`/`secure`)
+- Joins obs-fold header continuation lines (RFC 7230 §3.2.4)
 - Populates `postData.mimeType` and `response.content.mimeType` from
   `Content-Type` (params like `;charset=` stripped)
 - `bodySize` is computed from raw byte length, not character count (correct for
   multi-byte UTF-8 and binary bodies)
-- Populates `timings.wait` and `entry.time` from Caido's response duration when
-  present
-- Binary bodies that fail UTF-8 decoding fall back to replacement characters
+- Populates `timings.wait` and `entry.time` from `response.duration` when
+  present, else from the request/response `created_at` delta (epoch ms) in
+  official exports
+- Binary response bodies that fail UTF-8 decoding are emitted base64-encoded
+  with `content.encoding: "base64"` (per HAR 1.2) so bytes survive round-trips
+- Chunked bodies (`Transfer-Encoding: chunked`) are de-chunked when the
+  framing validates
+- Populates `response.redirectURL` from `Location` headers
+- Unwraps wrapped input roots (`{"data": {"requests": {"nodes": [...]}}}`);
+  invalid or non-array input fails with a clear message
 
 ## Requirements
 
@@ -95,8 +124,11 @@ python -m pytest tests/
 
 - The entire JSON export is loaded into memory — not suited to very large exports
 - No stdin/stdout support, filtering, or multi-file merge yet (see `TODO.md`)
-- Non-standard Caido field shapes (alternate timing/response key names) are
-  handled on a best-effort basis
+- Binary **request** bodies fall back to replacement characters — HAR 1.2
+  defines no `encoding` field for `postData` (responses are handled via base64)
+- De-chunking is gated on the `Transfer-Encoding: chunked` header plus strict
+  framing validation; behavior against live chunked exports should be
+  verified against a running Caido instance
 
 ## Acknowledgments
 
