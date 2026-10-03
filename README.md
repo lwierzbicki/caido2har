@@ -98,6 +98,10 @@ disk.
 - Handles both `\r\n` and `\n` line endings
 - Decodes base64-encoded request/response blobs (strict validation — corrupt
   blobs are skipped with a warning, never silently mangled)
+- Malformed entry fields never crash a conversion: non-dict `response`
+  values are skipped like missing payloads, out-of-range/`NaN`/`Infinity`
+  `created_at` fall back to the epoch default, and garbage
+  `duration`/`time`/`time_ms` values fall through to the next timing source
 - Reconstructs the URL from scheme/TLS, host, and the request-line path (query
   string preserved without duplication); absolute-form request lines
   (`GET http://host/x`) and CONNECT authority-form are used as-is
@@ -121,8 +125,11 @@ disk.
   (`content.size` becomes the decompressed length and `content.compression`
   the bytes saved); unsupported codings (`br`, `zstd`) or bytes that fail to
   decode are kept untouched
+- Decompression is capped at 1 GiB of decoded output (zip-bomb guard) —
+  oversized decodes keep the wire bytes untouched instead of exhausting memory
 - Populates `postData.params` for `application/x-www-form-urlencoded`
-  request bodies (blank values kept)
+  request bodies (blank values kept); bodies carrying a `Content-Encoding`
+  yield no params, since compressed wire bytes are not form data
 - Computes `headersSize` (request and response) from the raw message bytes
 - Populates `response.redirectURL` from `Location` headers
 - Unwraps wrapped input roots (`{"data": {"requests": {"nodes": [...]}}}`);

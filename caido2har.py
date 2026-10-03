@@ -5,6 +5,8 @@ import sys
 import base64
 import binascii
 import gzip
+import io
+import math
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,7 +14,7 @@ from urllib.parse import urlsplit, parse_qsl
 
 import click
 
-__version__ = "0.5"
+__version__ = "0.6"
 
 
 def _to_iso_datetime(value):
@@ -20,13 +22,17 @@ def _to_iso_datetime(value):
 
     Caido exports timestamps as epoch milliseconds (int); older exports
     and hand-made files may carry ISO strings. Returns the epoch default
-    for missing values (HAR requires a date string).
+    for missing or unparseable values (HAR requires a date string).
     """
     if value is None:
         return "1970-01-01T00:00:00Z"
     if isinstance(value, (int, float)):
-        seconds = value / 1000 if value > 1e12 else value
-        dt = datetime.fromtimestamp(seconds, tz=timezone.utc)
+        try:
+            seconds = value / 1000 if value > 1e12 else value
+            dt = datetime.fromtimestamp(seconds, tz=timezone.utc)
+        except (ValueError, OSError, OverflowError):
+            # out-of-range years, NaN, infinities, or platform overflows
+            return "1970-01-01T00:00:00Z"
         return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
     return str(value)
 
@@ -205,22 +211,59 @@ def _maybe_dechunk(body_bytes: bytes, headers: list) -> bytes:
 
 _SUPPORTED_CODINGS = {"gzip", "x-gzip", "deflate"}
 
+# Hard limit on decompressed body size. Responses exceeding it keep their
+# wire bytes untouched, so a small compressed payload cannot exhaust memory.
+_MAX_DECODED_SIZE = 1024 * 1024 * 1024  # 1 GiB
+
+
+def _bounded_gzip_decompress(data: bytes) -> bytes:
+    """gzip.decompress with a hard output cap (multi-member safe)."""
+    out = bytearray()
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            out += chunk
+            if len(out) > _MAX_DECODED_SIZE:
+                raise ValueError("decompressed body exceeds safety cap")
+    return bytes(out)
+
+
+def _bounded_zlib_decompress(data: bytes, wbits: int) -> bytes:
+    """One-shot zlib.decompress with a hard output cap.
+
+    The eof check preserves one-shot semantics: truncated streams raise
+    zlib.error instead of returning a partial decode.
+    """
+    dec = zlib.decompressobj(wbits)
+    out = dec.decompress(data, _MAX_DECODED_SIZE + 1)
+    if len(out) > _MAX_DECODED_SIZE or dec.unconsumed_tail:
+        raise ValueError("decompressed body exceeds safety cap")
+    if not dec.eof:
+        raise zlib.error("incomplete or truncated stream")
+    out += dec.flush()
+    if len(out) > _MAX_DECODED_SIZE:
+        raise ValueError("decompressed body exceeds safety cap")
+    return out
+
 
 def _inflate(data: bytes) -> bytes:
     try:
-        return zlib.decompress(data)
+        return _bounded_zlib_decompress(data, 15)
     except zlib.error:
         # Many servers send raw deflate (RFC 1951) despite the spec
-        return zlib.decompress(data, -15)
+        return _bounded_zlib_decompress(data, -15)
 
 
 def _maybe_decompress(body_bytes: bytes, headers: list):
     """Decode Content-Encoding when every coding is one we support.
 
     Returns (decoded_bytes, bytes_saved). When the header is absent, uses
-    an unsupported coding (br, zstd, ...), or the bytes fail to decode, the
-    body is returned untouched with 0 saved — e.g. exports where Caido
-    already stored the decoded body while keeping the header.
+    an unsupported coding (br, zstd, ...), the bytes fail to decode, or the
+    decoded size would exceed the decompression-bomb cap, the body is
+    returned untouched with 0 saved — e.g. exports where Caido already
+    stored the decoded body while keeping the header.
     """
     header_val = _get_header(headers, "content-encoding").strip().lower()
     if not header_val:
@@ -231,8 +274,12 @@ def _maybe_decompress(body_bytes: bytes, headers: list):
     out = body_bytes
     try:
         for coding in codings:
-            out = gzip.decompress(out) if coding in ("gzip", "x-gzip") else _inflate(out)
-    except (zlib.error, OSError, EOFError):
+            out = (
+                _bounded_gzip_decompress(out)
+                if coding in ("gzip", "x-gzip")
+                else _inflate(out)
+            )
+    except (zlib.error, OSError, EOFError, ValueError):
         return body_bytes, 0
     return out, len(out) - len(body_bytes)
 
@@ -301,7 +348,10 @@ def parse_raw_request(raw, host, is_tls, port, path):
             "text": body_text,
             "params": [],
         }
-        if "application/x-www-form-urlencoded" in mime_type:
+        # Form params are only parsed from unencoded bodies: with a
+        # Content-Encoding the bytes are compressed wire data, not form data.
+        body_encoding = _get_header(headers, "content-encoding").strip().lower()
+        if "application/x-www-form-urlencoded" in mime_type and body_encoding in ("", "identity"):
             req["postData"]["params"] = [
                 {"name": k, "value": v}
                 for k, v in parse_qsl(body_text, keep_blank_values=True)
@@ -372,6 +422,29 @@ def get_entry_id(item, idx):
     )
 
 
+def _coerce_duration_ms(value):
+    """Best-effort coercion of a duration field to non-negative milliseconds.
+
+    Accepts ints, floats, and numeric strings. Returns 0 for missing
+    values, bools, non-numeric strings, NaN/infinities, and negatives —
+    callers fall through to the next timing source.
+    """
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        ms = value
+    elif isinstance(value, str):
+        try:
+            ms = float(value.strip())
+        except ValueError:
+            return 0
+    else:
+        return 0
+    if not math.isfinite(ms) or ms < 0:
+        return 0
+    return ms
+
+
 def _unwrap_export(data):
     """Peel common container shapes (raw GraphQL responses etc.) down to
     the entry list: {"data": {"requests": {"nodes": [...]}}} -> [...]."""
@@ -425,16 +498,19 @@ def caido_to_har(input_path: Path, output_path: Path):
         req_created_at = item.get("created_at")
 
         raw_req = item.get("raw", "")
-        resp = item.get("response", {}) or {}
+        resp = item.get("response")
+        if not isinstance(resp, dict):
+            # truthy garbage (string/list/number) has no raw payload to read
+            resp = {}
         raw_resp = resp.get("raw") or item.get("response_raw", "")
 
-        # Caido may expose response duration under various field names
-        duration_ms = (
-            resp.get("duration")
-            or resp.get("time")
-            or resp.get("time_ms")
-            or 0
-        )
+        # Caido may expose response duration under various field names;
+        # garbage values are skipped, not trusted
+        duration_ms = 0
+        for field in ("duration", "time", "time_ms"):
+            duration_ms = _coerce_duration_ms(resp.get(field))
+            if duration_ms:
+                break
 
         # Official Caido exports carry no duration; the request/response
         # created_at pair (epoch ms) yields the same measurement.

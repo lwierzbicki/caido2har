@@ -180,6 +180,30 @@ class TestParseRawRequest:
         req = parse_raw_request(b64(raw), "x", True, 443, "/")
         assert req["postData"]["params"] == []
 
+    # Compressed urlencoded bodies are wire bytes, not parseable form data
+    def test_urlencoded_params_not_parsed_from_compressed_body(self):
+        raw = (
+            b"POST /api/login HTTP/1.1\r\nHost: x.com\r\n"
+            b"Content-Type: application/x-www-form-urlencoded\r\n"
+            b"Content-Encoding: gzip\r\n\r\n" + gzip.compress(b"user=alice&pass=secret")
+        )
+        req = parse_raw_request(b64(raw), "x.com", True, 443, "/api/login")
+        assert req["postData"]["params"] == []
+        assert req["postData"]["text"] != "user=alice&pass=secret"
+        assert req["postData"]["mimeType"] == "application/x-www-form-urlencoded"
+
+    def test_urlencoded_params_parsed_with_identity_encoding(self):
+        raw = (
+            b"POST /api/login HTTP/1.1\r\nHost: x.com\r\n"
+            b"Content-Type: application/x-www-form-urlencoded\r\n"
+            b"Content-Encoding: identity\r\n\r\nuser=alice&pass=secret"
+        )
+        req = parse_raw_request(b64(raw), "x.com", True, 443, "/api/login")
+        assert req["postData"]["params"] == [
+            {"name": "user", "value": "alice"},
+            {"name": "pass", "value": "secret"},
+        ]
+
     def test_body_size_is_byte_count_not_char_count(self):
         # "café" is 4 chars but 5 bytes in UTF-8
         body = "café".encode("utf-8")
@@ -490,6 +514,45 @@ class TestResponseDecompression:
         assert base64.b64decode(resp["content"]["text"]) == payload
         assert resp["content"]["size"] == len(payload)
 
+    # Decompression-bomb guard: decoding beyond the cap keeps the wire bytes
+    def test_gzip_bomb_over_cap_kept_untouched(self, monkeypatch):
+        monkeypatch.setattr("caido2har._MAX_DECODED_SIZE", 1024)
+        bomb = gzip.compress(b"\x00" * 100 * 1024)
+        resp = self._resp(b"gzip", bomb)
+        assert resp["content"]["encoding"] == "base64"
+        assert base64.b64decode(resp["content"]["text"]) == bomb
+        assert "compression" not in resp["content"]
+        assert resp["content"]["size"] == len(bomb)
+        assert resp["bodySize"] == len(bomb)
+
+    def test_deflate_bomb_over_cap_kept_untouched(self, monkeypatch):
+        monkeypatch.setattr("caido2har._MAX_DECODED_SIZE", 1024)
+        bomb = zlib.compress(b"\x00" * 100 * 1024)
+        resp = self._resp(b"deflate", bomb)
+        assert base64.b64decode(resp["content"]["text"]) == bomb
+        assert "compression" not in resp["content"]
+        assert resp["content"]["size"] == len(bomb)
+
+    def test_body_under_cap_still_decompresses(self, monkeypatch):
+        monkeypatch.setattr("caido2har._MAX_DECODED_SIZE", 1024)
+        body = b"y" * 512
+        resp = self._resp(b"gzip", gzip.compress(body))
+        assert resp["content"]["text"] == body.decode("utf-8")
+        assert resp["content"]["size"] == 512
+
+    # Pin: the cap refactor must not make truncated streams partially decode
+    def test_truncated_gzip_still_kept_untouched(self):
+        truncated = gzip.compress(b"full payload here")[:-4]
+        resp = self._resp(b"gzip", truncated)
+        assert base64.b64decode(resp["content"]["text"]) == truncated
+        assert "compression" not in resp["content"]
+
+    def test_truncated_deflate_still_kept_untouched(self):
+        truncated = zlib.compress(b"full payload here")[:-4]
+        resp = self._resp(b"deflate", truncated)
+        assert base64.b64decode(resp["content"]["text"]) == truncated
+        assert "compression" not in resp["content"]
+
 
 # ---------------------------------------------------------------------------
 # headersSize — computed from raw message bytes (head section + boundary)
@@ -614,6 +677,58 @@ class TestCaidoToHar:
         har = self._run(tmp_path, [e])
         entry = har["log"]["entries"][0]
         assert entry["time"] == sum(entry["timings"].values())
+
+    # --- one malformed entry must never crash the whole conversion ---
+
+    def test_non_dict_response_skipped_not_crash(self, tmp_path):
+        # truthy garbage in `response` used to raise AttributeError mid-run
+        for bad in ("not a dict", 123, [{"raw": "x"}], True):
+            har = self._run(tmp_path, [self._entry(response=bad)])
+            assert har["log"]["entries"] == []
+
+    def test_out_of_range_created_at_falls_back_to_epoch(self, tmp_path):
+        # microseconds / year > 9999 / huge ints used to raise ValueError
+        for bad in (1755348935446123, 99999999999999999999, -99999999999999999999):
+            har = self._run(tmp_path, [self._entry(created_at=bad)])
+            entry = har["log"]["entries"][0]
+            assert entry["startedDateTime"] == "1970-01-01T00:00:00Z"
+            assert entry["response"]["status"] == 200
+
+    def test_non_finite_created_at_falls_back_to_epoch(self, tmp_path):
+        # json.load() accepts NaN/Infinity literals in exports
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            har = self._run(tmp_path, [self._entry(created_at=bad)])
+            assert har["log"]["entries"][0]["startedDateTime"] == "1970-01-01T00:00:00Z"
+
+    def test_non_numeric_duration_ignored_not_crash(self, tmp_path):
+        # "fast" etc. used to raise TypeError in sum(timings.values())
+        for bad in ("fast", float("nan"), float("inf"), True, [50], {"ms": 50}):
+            e = self._entry()
+            e["response"]["duration"] = bad
+            har = self._run(tmp_path, [e])
+            entry = har["log"]["entries"][0]
+            assert entry["timings"]["wait"] == 0
+            assert entry["time"] == 0
+
+    def test_non_numeric_time_fields_ignored(self, tmp_path):
+        e = self._entry()
+        e["response"]["time"] = "yesterday"
+        har = self._run(tmp_path, [e])
+        assert har["log"]["entries"][0]["timings"]["wait"] == 0
+
+    def test_numeric_string_duration_coerced(self, tmp_path):
+        e = self._entry()
+        e["response"]["duration"] = "123"
+        har = self._run(tmp_path, [e])
+        assert har["log"]["entries"][0]["timings"]["wait"] == 123
+
+    def test_negative_duration_falls_back_to_created_at_delta(self, tmp_path):
+        e = self._entry()
+        e["created_at"] = 1755348935446
+        e["response"]["created_at"] = 1755348935578
+        e["response"]["duration"] = -999
+        har = self._run(tmp_path, [e])
+        assert har["log"]["entries"][0]["timings"]["wait"] == 132
 
     # Fixture-based round-trip
     def test_fixture_round_trip(self, tmp_path):

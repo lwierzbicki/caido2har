@@ -39,7 +39,29 @@ the wire size; conservative fallback keeps undecodable bytes untouched),
 `postData.params` for urlencoded request bodies, `headersSize` computed from
 raw bytes, `--version` flag, `pyproject.toml` with a `caido2har` console
 script, and the dead Caido docs link (docs moved to `docs.caido.io`).
-Two items remain open:
+
+## Post-audit notes (2026-10-03, second pre-open-source audit)
+
+Fixed in 0.6 — three whole-run crashes on malformed entry fields, one
+resource-exhaustion guard, one data-quality bug:
+
+- **Non-dict `response` values** (strings, lists, numbers) used to raise
+  `AttributeError` mid-run; they now skip like missing payloads.
+- **Out-of-range `created_at`** (microsecond timestamps, year > 9999,
+  huge ints, `NaN`, `Infinity`) used to raise `ValueError`/`OSError`;
+  it now falls back to the epoch default and the entry still converts.
+- **Non-numeric `duration`/`time`/`time_ms`** used to raise `TypeError`
+  in `sum(timings.values())`; garbage values are now ignored, numeric
+  strings are coerced, and negatives fall through to the `created_at`
+  delta.
+- **Decompression bomb guard:** gzip/deflate decoding is capped at 1 GiB
+  of output; oversized decodes keep the wire bytes untouched (verified:
+  a 7 MiB export expanding to 6 GiB peaks at ~1.2 GiB RSS).
+- **`postData.params` no longer parsed from compressed request bodies**
+  (`Content-Encoding` present → params stay `[]`); `identity` still
+  parses.
+
+Remaining open items (unchanged):
 
 - **Verify transfer/content decoding against live Caido:** confirm whether
   Caido stores chunked responses as wire-format framing and compressed bodies
