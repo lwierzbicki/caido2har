@@ -16,8 +16,18 @@ portable HAR anywhere Python runs.
 
 ## Install
 
+Requires Python 3.8+.
+
+From a clone (no install):
+
 ```bash
 pip install -r requirements.txt
+```
+
+Or as a package (puts a `caido2har` command on your PATH):
+
+```bash
+pip install .
 ```
 
 Only dependency is `click`.
@@ -26,6 +36,8 @@ Only dependency is `click`.
 
 ```bash
 python caido2har.py -i export.json -o output.har
+# or, when installed:
+caido2har -i export.json -o output.har
 ```
 
 | Flag | Description |
@@ -33,6 +45,7 @@ python caido2har.py -i export.json -o output.har
 | `-i / --input` | Path to Caido JSON export |
 | `-o / --output` | Path to write the HAR file |
 | `--strict` | Exit with code 2 if any entries were skipped |
+| `--version` | Show the tool version and exit |
 
 Entries with missing or unparseable request/response blobs are skipped with a
 warning on stderr; all other entries are written normally.
@@ -41,7 +54,7 @@ warning on stderr; all other entries are written normally.
 
 Caido exports a JSON array ("Export all / current rows" → "As JSON" from a
 traffic table). Each object contains base64-encoded raw HTTP traffic
-([official format reference](https://caido.io/docs/guides/exports_requests)):
+([official format reference](https://docs.caido.io/guides/exports_requests)):
 
 ```json
 [
@@ -104,6 +117,13 @@ disk.
   with `content.encoding: "base64"` (per HAR 1.2) so bytes survive round-trips
 - Chunked bodies (`Transfer-Encoding: chunked`) are de-chunked when the
   framing validates
+- Decompresses `gzip`/`x-gzip`/`deflate` response bodies after de-chunking
+  (`content.size` becomes the decompressed length and `content.compression`
+  the bytes saved); unsupported codings (`br`, `zstd`) or bytes that fail to
+  decode are kept untouched
+- Populates `postData.params` for `application/x-www-form-urlencoded`
+  request bodies (blank values kept)
+- Computes `headersSize` (request and response) from the raw message bytes
 - Populates `response.redirectURL` from `Location` headers
 - Unwraps wrapped input roots (`{"data": {"requests": {"nodes": [...]}}}`);
   invalid or non-array input fails with a clear message
@@ -126,9 +146,12 @@ python -m pytest tests/
 - No stdin/stdout support, filtering, or multi-file merge yet (see `TODO.md`)
 - Binary **request** bodies fall back to replacement characters — HAR 1.2
   defines no `encoding` field for `postData` (responses are handled via base64)
-- De-chunking is gated on the `Transfer-Encoding: chunked` header plus strict
-  framing validation; behavior against live chunked exports should be
-  verified against a running Caido instance
+- `br`/`zstd` response codings are not decompressed (bodies are kept as
+  received, base64 in `content.text` when binary)
+- De-chunking and content decoding are gated on the `Transfer-Encoding` /
+  `Content-Encoding` headers plus strict validation of the actual bytes;
+  behavior against live chunked or compressed exports should be verified
+  against a running Caido instance
 
 ## Acknowledgments
 

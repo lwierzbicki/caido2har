@@ -4,13 +4,15 @@ import re
 import sys
 import base64
 import binascii
+import gzip
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qsl
 
 import click
 
-__version__ = "0.4"
+__version__ = "0.5"
 
 
 def _to_iso_datetime(value):
@@ -44,11 +46,12 @@ def decode_caido_raw(raw: str) -> bytes:
 
 
 def _split_head_body(data: bytes):
-    """Split raw HTTP bytes into (header_section_bytes, body_bytes).
+    """Split raw HTTP bytes into (header_section_bytes, body_bytes, sep_len).
 
     The first boundary wins regardless of separator form, so a body that
     contains a different separator than its header section is not split
-    at the wrong offset.
+    at the wrong offset. sep_len is the byte length of the boundary that
+    was consumed (4 for CRLFCRLF, 2 for LFLF, 0 when there is no body).
     """
     boundaries = []
     crlf_idx = data.find(b"\r\n\r\n")
@@ -58,9 +61,9 @@ def _split_head_body(data: bytes):
     if lf_idx != -1:
         boundaries.append((lf_idx, 2))
     if not boundaries:
-        return data, b""
+        return data, b"", 0
     idx, size = min(boundaries)
-    return data[:idx], data[idx + size:]
+    return data[:idx], data[idx + size:], size
 
 
 def _first_line(header_section: bytes) -> str:
@@ -200,9 +203,43 @@ def _maybe_dechunk(body_bytes: bytes, headers: list) -> bytes:
     return body_bytes
 
 
+_SUPPORTED_CODINGS = {"gzip", "x-gzip", "deflate"}
+
+
+def _inflate(data: bytes) -> bytes:
+    try:
+        return zlib.decompress(data)
+    except zlib.error:
+        # Many servers send raw deflate (RFC 1951) despite the spec
+        return zlib.decompress(data, -15)
+
+
+def _maybe_decompress(body_bytes: bytes, headers: list):
+    """Decode Content-Encoding when every coding is one we support.
+
+    Returns (decoded_bytes, bytes_saved). When the header is absent, uses
+    an unsupported coding (br, zstd, ...), or the bytes fail to decode, the
+    body is returned untouched with 0 saved — e.g. exports where Caido
+    already stored the decoded body while keeping the header.
+    """
+    header_val = _get_header(headers, "content-encoding").strip().lower()
+    if not header_val:
+        return body_bytes, 0
+    codings = [c.strip() for c in header_val.split(",") if c.strip()]
+    if not codings or not all(c in _SUPPORTED_CODINGS for c in codings):
+        return body_bytes, 0
+    out = body_bytes
+    try:
+        for coding in codings:
+            out = gzip.decompress(out) if coding in ("gzip", "x-gzip") else _inflate(out)
+    except (zlib.error, OSError, EOFError):
+        return body_bytes, 0
+    return out, len(out) - len(body_bytes)
+
+
 def parse_raw_request(raw, host, is_tls, port, path):
     data = decode_caido_raw(raw)
-    head_bytes, body_bytes = _split_head_body(data)
+    head_bytes, body_bytes, sep_len = _split_head_body(data)
 
     fl = _first_line(head_bytes)
     parts = fl.split()
@@ -254,7 +291,7 @@ def parse_raw_request(raw, host, is_tls, port, path):
         "cookies": cookies,
         "headers": headers,
         "queryString": query,
-        "headersSize": -1,
+        "headersSize": len(head_bytes) + sep_len,
         "bodySize": body_size,
     }
 
@@ -264,13 +301,18 @@ def parse_raw_request(raw, host, is_tls, port, path):
             "text": body_text,
             "params": [],
         }
+        if "application/x-www-form-urlencoded" in mime_type:
+            req["postData"]["params"] = [
+                {"name": k, "value": v}
+                for k, v in parse_qsl(body_text, keep_blank_values=True)
+            ]
 
     return req
 
 
 def parse_raw_response(raw):
     data = decode_caido_raw(raw)
-    head_bytes, body_bytes = _split_head_body(data)
+    head_bytes, body_bytes, sep_len = _split_head_body(data)
 
     fl = _first_line(head_bytes)
     parts = fl.split(" ", 2)
@@ -287,7 +329,7 @@ def parse_raw_response(raw):
     redirect_url = _get_header(headers, "location")
 
     body_bytes = _maybe_dechunk(body_bytes, headers)
-    body_size = len(body_bytes)
+    body_size = len(body_bytes)  # entity size as received (post transfer-decode)
 
     content = {
         "size": body_size,
@@ -295,11 +337,16 @@ def parse_raw_response(raw):
         "text": "",
     }
     if body_bytes:
+        decoded, saved = _maybe_decompress(body_bytes, headers)
+        if saved:
+            # content.size is the decoded length; compression = bytes saved
+            content["size"] = len(decoded)
+            content["compression"] = saved
         try:
-            content["text"] = body_bytes.decode("utf-8")
+            content["text"] = decoded.decode("utf-8")
         except UnicodeDecodeError:
             # HAR 1.2: binary payloads are base64 with content.encoding set
-            content["text"] = base64.b64encode(body_bytes).decode("ascii")
+            content["text"] = base64.b64encode(decoded).decode("ascii")
             content["encoding"] = "base64"
 
     return {
@@ -310,7 +357,7 @@ def parse_raw_response(raw):
         "headers": headers,
         "content": content,
         "redirectURL": redirect_url,
-        "headersSize": -1,
+        "headersSize": len(head_bytes) + sep_len,
         "bodySize": body_size,
     }
 
@@ -471,6 +518,7 @@ def caido_to_har(input_path: Path, output_path: Path):
 
 
 @click.command()
+@click.version_option(version=__version__)
 @click.option(
     "-i",
     "--input",

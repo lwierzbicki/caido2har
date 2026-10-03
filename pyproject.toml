@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "caido2har"
+description = "Convert a Caido proxy JSON export into a HAR (HTTP Archive 1.2) file"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "Lukasz Wierzbicki" }]
+keywords = ["caido", "har", "http", "proxy", "pentest", "security"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Security",
+]
+dependencies = ["click>=8.0"]
+dynamic = ["version"]
+
+[project.scripts]
+caido2har = "caido2har:cli"
+
+[project.urls]
+Homepage = "https://github.com/lwierzbicki/caido2har"
+
+[tool.setuptools]
+py-modules = ["caido2har"]
+
+[tool.setuptools.dynamic]
+version = { attr = "caido2har.__version__" }

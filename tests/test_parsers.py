@@ -1,6 +1,8 @@
 import base64
+import gzip
 import json
 import sys
+import zlib
 from datetime import datetime
 from pathlib import Path
 
@@ -10,6 +12,7 @@ from click.testing import CliRunner
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from caido2har import (
+    __version__,
     decode_caido_raw,
     parse_raw_request,
     parse_raw_response,
@@ -151,6 +154,31 @@ class TestParseRawRequest:
     def test_post_mime_type_from_content_type_header(self):
         req = parse_raw_request(b64(POST_REQ_BYTES), "api.example.com", True, 443, "/")
         assert req["postData"]["mimeType"] == "application/x-www-form-urlencoded"
+
+    # urlencoded bodies are parsed into postData.params
+    def test_urlencoded_post_params_parsed(self):
+        req = parse_raw_request(b64(POST_REQ_BYTES), "api.example.com", True, 443, "/")
+        assert req["postData"]["params"] == [
+            {"name": "user", "value": "alice"},
+            {"name": "pass", "value": "secret"},
+        ]
+
+    def test_urlencoded_post_params_blank_value_kept(self):
+        raw = (
+            b"POST / HTTP/1.1\r\nHost: x\r\n"
+            b"Content-Type: application/x-www-form-urlencoded\r\n\r\n"
+            b"flag&a=1"
+        )
+        req = parse_raw_request(b64(raw), "x", True, 443, "/")
+        assert req["postData"]["params"] == [
+            {"name": "flag", "value": ""},
+            {"name": "a", "value": "1"},
+        ]
+
+    def test_non_urlencoded_body_params_empty(self):
+        raw = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\n\r\njust text"
+        req = parse_raw_request(b64(raw), "x", True, 443, "/")
+        assert req["postData"]["params"] == []
 
     def test_body_size_is_byte_count_not_char_count(self):
         # "café" is 4 chars but 5 bytes in UTF-8
@@ -362,6 +390,136 @@ class TestParseRawResponse:
 
 
 # ---------------------------------------------------------------------------
+# Response Content-Encoding — gzip / deflate decompression
+# ---------------------------------------------------------------------------
+
+class TestResponseDecompression:
+    def _resp(self, content_encoding: bytes, body: bytes, headers_extra: bytes = b""):
+        raw = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain\r\n"
+            + headers_extra
+            + b"Content-Encoding: " + content_encoding + b"\r\n\r\n"
+            + body
+        )
+        return parse_raw_response(b64(raw))
+
+    def test_gzip_body_decompressed(self):
+        body = b"hello compressed world " * 5
+        gz = gzip.compress(body)
+        resp = self._resp(b"gzip", gz)
+        assert resp["content"]["text"] == body.decode("utf-8")
+        assert resp["content"]["size"] == len(body)
+        assert resp["content"]["compression"] == len(body) - len(gz)
+        assert "encoding" not in resp["content"]
+        # bodySize stays the wire (compressed) entity size
+        assert resp["bodySize"] == len(gz)
+
+    def test_x_gzip_alias_decompressed(self):
+        body = b"x-gzip alias body"
+        resp = self._resp(b"x-gzip", gzip.compress(body))
+        assert resp["content"]["text"] == body.decode("utf-8")
+
+    def test_chunked_then_gzip(self):
+        # The combination that breaks naive converters: de-chunk first,
+        # then gunzip.
+        body = b"hello gzip world " * 10
+        gz = gzip.compress(body)
+        chunked = b""
+        for i in range(0, len(gz), 7):
+            piece = gz[i:i + 7]
+            chunked += f"{len(piece):x}\r\n".encode() + piece + b"\r\n"
+        chunked += b"0\r\n\r\n"
+        raw = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+            b"Transfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n"
+            + chunked
+        )
+        resp = parse_raw_response(b64(raw))
+        assert resp["content"]["text"] == body.decode("utf-8")
+        assert resp["bodySize"] == len(gz)
+        assert resp["content"]["size"] == len(body)
+
+    def test_deflate_zlib_stream(self):
+        body = b"zlib wrapped deflate body"
+        resp = self._resp(b"deflate", zlib.compress(body))
+        assert resp["content"]["text"] == body.decode("utf-8")
+        assert resp["content"]["size"] == len(body)
+
+    def test_deflate_raw_stream(self):
+        # Servers commonly send raw deflate (no zlib wrapper) despite the spec
+        body = b"raw deflate body " * 3
+        co = zlib.compressobj(wbits=-15)
+        raw_deflate = co.compress(body) + co.flush()
+        resp = self._resp(b"deflate", raw_deflate)
+        assert resp["content"]["text"] == body.decode("utf-8")
+
+    def test_double_gzip_chain(self):
+        body = b"nested gzip payload"
+        twice = gzip.compress(gzip.compress(body))
+        resp = self._resp(b"gzip, gzip", twice)
+        assert resp["content"]["text"] == body.decode("utf-8")
+
+    def test_invalid_gzip_bytes_kept_untouched(self):
+        bogus = b"\x1f\x8bNOTREALLYGZIP" + b"x" * 40
+        resp = self._resp(b"gzip", bogus)
+        assert resp["content"]["encoding"] == "base64"
+        assert base64.b64decode(resp["content"]["text"]) == bogus
+        assert "compression" not in resp["content"]
+        assert resp["bodySize"] == len(bogus)
+
+    def test_unsupported_coding_brotli_untouched(self):
+        blob = b"\xff\xff\xffbrbinaryish\x00\x01"
+        resp = self._resp(b"br", blob)
+        assert resp["content"]["encoding"] == "base64"
+        assert base64.b64decode(resp["content"]["text"]) == blob
+        assert "compression" not in resp["content"]
+
+    def test_header_present_but_plain_body_kept(self):
+        # If Caido stored decoded bodies while keeping the header, the plain
+        # bytes must pass through un-mangled.
+        plain = b"plain body, not gzip"
+        resp = self._resp(b"gzip", plain)
+        assert resp["content"]["text"] == plain.decode("utf-8")
+        assert "compression" not in resp["content"]
+
+    def test_gzip_binary_payload_base64_after_decompression(self):
+        payload = b"\xff\xfe\x00binary\x01" * 4
+        resp = self._resp(b"gzip", gzip.compress(payload))
+        assert resp["content"]["encoding"] == "base64"
+        assert base64.b64decode(resp["content"]["text"]) == payload
+        assert resp["content"]["size"] == len(payload)
+
+
+# ---------------------------------------------------------------------------
+# headersSize — computed from raw message bytes (head section + boundary)
+# ---------------------------------------------------------------------------
+
+class TestHeadersSize:
+    def test_request_headers_size(self):
+        # head section (request line + headers, no trailing CRLF) + CRLFCRLF
+        head = REQ_BYTES.split(b"\r\n\r\n", 1)[0]
+        req = parse_raw_request(b64(REQ_BYTES), "example.com", True, 443, "/")
+        assert req["headersSize"] == len(head) + 4
+
+    def test_response_headers_size(self):
+        head = RESP_BYTES.split(b"\r\n\r\n", 1)[0]
+        resp = parse_raw_response(b64(RESP_BYTES))
+        assert resp["headersSize"] == len(head) + 4
+
+    def test_no_boundary_all_head(self):
+        raw = b"GET / HTTP/1.1\r\nHost: x"
+        req = parse_raw_request(b64(raw), "x", True, 443, "/")
+        assert req["headersSize"] == len(raw)
+        assert req["bodySize"] == 0
+
+    def test_lf_boundary_shorter(self):
+        raw = b"GET / HTTP/1.1\nHost: x\n\nbody"
+        req = parse_raw_request(b64(raw), "x", True, 443, "/")
+        assert req["headersSize"] == len(b"GET / HTTP/1.1\nHost: x") + 2
+
+
+# ---------------------------------------------------------------------------
 # caido_to_har (integration)
 # ---------------------------------------------------------------------------
 
@@ -469,7 +627,7 @@ class TestCaidoToHar:
 
 # ---------------------------------------------------------------------------
 # Official Caido export fixture (downloaded from Caido documentation:
-# https://caido.io/docs/guides/exports_requests)
+# https://docs.caido.io/guides/exports_requests)
 #
 # Real exports differ from the synthetic fixture: created_at is epoch-ms int,
 # id is int, and response carries status_code/created_at instead of duration.
@@ -546,20 +704,23 @@ class TestOfficialCaidoExport:
 class TestSplitHeadBody:
     def test_lf_headers_crlf_in_body_first_boundary_wins(self):
         data = b"GET / HTTP/1.1\nHost: x\n\nBODY\r\n\r\nMORE"
-        head, body = _split_head_body(data)
+        head, body, sep_len = _split_head_body(data)
         assert head == b"GET / HTTP/1.1\nHost: x"
         assert body == b"BODY\r\n\r\nMORE"
+        assert sep_len == 2
 
     def test_crlf_headers_still_split_at_crlf_crlf(self):
         data = b"GET / HTTP/1.1\r\nHost: x\r\n\r\nBODY\n\nMORE"
-        head, body = _split_head_body(data)
+        head, body, sep_len = _split_head_body(data)
         assert head == b"GET / HTTP/1.1\r\nHost: x"
         assert body == b"BODY\n\nMORE"
+        assert sep_len == 4
 
     def test_no_boundary_all_head(self):
         assert _split_head_body(b"GET / HTTP/1.1\r\nHost: x") == (
             b"GET / HTTP/1.1\r\nHost: x",
             b"",
+            0,
         )
 
 
@@ -618,6 +779,11 @@ class TestInputRobustness:
 # ---------------------------------------------------------------------------
 
 class TestCli:
+    def test_version_flag(self):
+        result = CliRunner().invoke(cli, ["--version"])
+        assert result.exit_code == 0
+        assert __version__ in result.output
+
     def _write_input(self, tmp_path, entries):
         inp = tmp_path / "in.json"
         inp.write_text(json.dumps(entries))
