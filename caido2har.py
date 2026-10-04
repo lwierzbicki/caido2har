@@ -4,9 +4,8 @@ import re
 import sys
 import base64
 import binascii
-import gzip
-import io
 import math
+import os
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,18 +13,21 @@ from urllib.parse import urlsplit, parse_qsl
 
 import click
 
-__version__ = "0.7"
+__version__ = "0.8"
 
 
 def _to_iso_datetime(value):
     """Coerce Caido's created_at into an ISO 8601 string for HAR.
 
-    Caido exports timestamps as epoch milliseconds (int); older exports
-    and hand-made files may carry ISO 8601 strings, which pass through
-    verbatim. Everything else — missing values, garbage strings, bools,
-    non-scalars, out-of-range or non-finite numbers — falls back to the
-    epoch default: startedDateTime is a required HAR field and must
-    always carry a valid date.
+    Caido exports timestamps as epoch milliseconds (int); numeric
+    strings (10+ digits: epoch seconds or milliseconds) are coerced
+    through the same path. ISO 8601 strings pass through verbatim
+    (a lowercase "z" suffix is normalized to "Z"; everything else —
+    date-only and timezone-naive strings included — is valid ISO 8601
+    as-is). Missing values, garbage strings, bools, non-scalars,
+    out-of-range or non-finite numbers fall back to the epoch
+    default: startedDateTime is a required HAR field and must always
+    carry a valid date.
     """
     if value is None:
         return "1970-01-01T00:00:00Z"
@@ -41,6 +43,10 @@ def _to_iso_datetime(value):
         return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
     if isinstance(value, str):
         text = value.strip()
+        # epoch seconds/milliseconds serialized as a string: coerce
+        # instead of silently losing the timestamp
+        if re.fullmatch(r"\d{10,}", text):
+            return _to_iso_datetime(int(text))
         # Python <3.11 cannot parse the "Z" suffix, so probe with the
         # equivalent numeric offset.
         probe = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
@@ -48,6 +54,8 @@ def _to_iso_datetime(value):
             datetime.fromisoformat(probe)
         except ValueError:
             return "1970-01-01T00:00:00Z"
+        if text.endswith("z"):  # RFC 3339 requires the uppercase form
+            return text[:-1] + "Z"
         return text
     return "1970-01-01T00:00:00Z"
 
@@ -203,11 +211,13 @@ def _build_url(scheme: str, host: str, port: int, url_path: str) -> str:
     return f"{scheme}://{host_part}:{port}{url_path}"
 
 
-_CHUNK_SIZE_RE = re.compile(rb"([0-9a-fA-F]+)(;[^\r\n]*)?\r\n")
+_CHUNK_SIZE_RE = re.compile(rb"([0-9a-fA-F]+)(;[^\r\n]*)?(?:\r\n|\n)")
 
 
 def _dechunk_body(body: bytes):
-    """Strictly decode chunked transfer framing (RFC 7230 §4.1).
+    """Strictly decode chunked transfer framing (RFC 7230 §4.1),
+    accepting CRLF or LF terminators — matching the tool's leniency
+    for LF-only messages elsewhere.
 
     Returns the decoded body, or None when the bytes are not valid chunked
     framing — the caller then keeps the body untouched.
@@ -221,14 +231,22 @@ def _dechunk_body(body: bytes):
         size = int(m.group(1), 16)
         rest = rest[m.end():]
         if size == 0:
-            # final CRLF, optional trailer section, or (lenient) nothing left
-            if rest in (b"", b"\r\n") or rest.endswith(b"\r\n\r\n"):
+            # final terminator, optional trailer section, or (lenient) nothing left
+            if rest in (b"", b"\r\n", b"\n") or rest.endswith(
+                (b"\r\n\r\n", b"\n\n")
+            ):
                 return bytes(out)
             return None
-        if len(rest) < size + 2 or rest[size:size + 2] != b"\r\n":
+        if len(rest) < size + 1:
             return None
-        out += rest[:size]
-        rest = rest[size + 2:]
+        if rest[size:size + 2] == b"\r\n":
+            out += rest[:size]
+            rest = rest[size + 2:]
+        elif rest[size:size + 1] == b"\n":
+            out += rest[:size]
+            rest = rest[size + 1:]
+        else:
+            return None
 
 
 def _maybe_dechunk(body_bytes: bytes, headers: list) -> bytes:
@@ -272,34 +290,46 @@ class _DecodeBudget:
 
 
 def _bounded_gzip_decompress(data: bytes) -> bytes:
-    """gzip.decompress with a hard output cap (multi-member safe)."""
+    """gzip decode with a hard output cap (multi-member safe).
+
+    Concatenated members decode in sequence. Bytes trailing the last
+    member that are not a valid next member raise zlib.error, so the
+    caller keeps the wire bytes instead of silently dropping the tail.
+    """
     out = bytearray()
-    with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            out += chunk
-            if len(out) > _MAX_DECODED_SIZE:
-                raise ValueError("decompressed body exceeds safety cap")
+    rest = data
+    while rest:
+        dec = zlib.decompressobj(31)
+        out += dec.decompress(rest, _MAX_DECODED_SIZE + 1)
+        if len(out) > _MAX_DECODED_SIZE or dec.unconsumed_tail:
+            raise ValueError("decompressed body exceeds safety cap")
+        out += dec.flush()
+        if len(out) > _MAX_DECODED_SIZE:
+            raise ValueError("decompressed body exceeds safety cap")
+        if not dec.eof:
+            raise zlib.error("incomplete or truncated stream")
+        rest = dec.unused_data
     return bytes(out)
 
 
 def _bounded_zlib_decompress(data: bytes, wbits: int) -> bytes:
     """One-shot zlib.decompress with a hard output cap.
 
-    The eof check preserves one-shot semantics: truncated streams raise
-    zlib.error instead of returning a partial decode.
+    Streams that end early or carry trailing bytes after the stream
+    terminator raise zlib.error: the caller keeps the wire bytes rather
+    than silently decoding a prefix or dropping the tail.
     """
     dec = zlib.decompressobj(wbits)
     out = dec.decompress(data, _MAX_DECODED_SIZE + 1)
     if len(out) > _MAX_DECODED_SIZE or dec.unconsumed_tail:
         raise ValueError("decompressed body exceeds safety cap")
-    if not dec.eof:
-        raise zlib.error("incomplete or truncated stream")
     out += dec.flush()
     if len(out) > _MAX_DECODED_SIZE:
         raise ValueError("decompressed body exceeds safety cap")
+    if not dec.eof:
+        raise zlib.error("incomplete or truncated stream")
+    if dec.unused_data:
+        raise zlib.error("trailing data after compressed stream")
     return out
 
 
@@ -314,19 +344,21 @@ def _inflate(data: bytes) -> bytes:
 def _maybe_decompress(body_bytes: bytes, headers: list, decode_budget=None):
     """Decode Content-Encoding when every coding is one we support.
 
-    Returns (decoded_bytes, bytes_saved). When the header is absent, uses
-    an unsupported coding (br, zstd, ...), the bytes fail to decode, the
-    decoded size would exceed the decompression-bomb cap, or the cumulative
-    decode_budget for the run is exhausted, the body is returned untouched
-    with 0 saved — e.g. exports where Caido already stored the decoded
-    body while keeping the header.
+    Returns (decoded_bytes, applied). applied is True only when the
+    body was actually decoded; when the header is absent, uses an
+    unsupported coding (br, zstd, ...), the bytes fail to decode or
+    carry trailing garbage, the decoded size would exceed the
+    decompression-bomb cap, or the cumulative decode_budget for the
+    run is exhausted, the body is returned untouched with applied
+    False — e.g. exports where Caido already stored the decoded body
+    while keeping the header.
     """
     header_val = _get_header(headers, "content-encoding").strip().lower()
     if not header_val:
-        return body_bytes, 0
+        return body_bytes, False
     codings = [c.strip() for c in header_val.split(",") if c.strip()]
     if not codings or not all(c in _SUPPORTED_CODINGS for c in codings):
-        return body_bytes, 0
+        return body_bytes, False
     out = body_bytes
     try:
         for coding in codings:
@@ -336,13 +368,13 @@ def _maybe_decompress(body_bytes: bytes, headers: list, decode_budget=None):
                 else _inflate(out)
             )
     except (zlib.error, OSError, EOFError, ValueError):
-        return body_bytes, 0
+        return body_bytes, False
     if decode_budget is not None and not decode_budget.spend(len(out)):
-        return body_bytes, 0
-    return out, len(out) - len(body_bytes)
+        return body_bytes, False
+    return out, True
 
 
-def parse_raw_request(raw, host, is_tls, port, path):
+def parse_raw_request(raw, host, is_tls, port, path, decode_budget=None):
     data = decode_caido_raw(raw)
     head_bytes, body_bytes, sep_len = _split_head_body(data)
 
@@ -363,7 +395,9 @@ def parse_raw_request(raw, host, is_tls, port, path):
     except (TypeError, ValueError):
         port = 443 if is_tls else 80
 
-    if not host:
+    # only a real host string from the export is trusted; garbage
+    # metadata (numbers, containers) falls back to the Host header
+    if not isinstance(host, str) or not host:
         host = _host_only(_get_header(headers, "host") or "localhost")
 
     if _path.startswith(("http://", "https://")):
@@ -383,13 +417,17 @@ def parse_raw_request(raw, host, is_tls, port, path):
         url = _build_url(scheme, host, port, url_path)
 
     body_bytes = _maybe_dechunk(body_bytes, headers)
+    # Content-Encoding on requests is decoded too (subject to the same
+    # budget/cap guards as responses): postData.text should carry the
+    # form data the server actually received, not compressed wire bytes
+    decoded_body, body_decoded = _maybe_decompress(body_bytes, headers, decode_budget)
 
     query = [
         {"name": k, "value": v}
         for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True)
     ]
     body_size = len(body_bytes)
-    body_text = body_bytes.decode("utf-8", errors="replace") if body_bytes else ""
+    body_text = decoded_body.decode("utf-8", errors="replace") if decoded_body else ""
     mime_type = _get_mime_type(headers)
     cookies = _parse_request_cookies(headers)
 
@@ -410,10 +448,15 @@ def parse_raw_request(raw, host, is_tls, port, path):
             "text": body_text,
             "params": [],
         }
-        # Form params are only parsed from unencoded bodies: with a
-        # Content-Encoding the bytes are compressed wire data, not form data.
+        # Params are parsed only when the bytes are real form data: no
+        # Content-Encoding, an explicit identity coding, or a compressed
+        # body that actually decoded above. Unsupported codings (br,
+        # zstd) or failed decodes leave the wire bytes, which are not
+        # form data.
         body_encoding = _get_header(headers, "content-encoding").strip().lower()
-        if "application/x-www-form-urlencoded" in mime_type and body_encoding in ("", "identity"):
+        if "application/x-www-form-urlencoded" in mime_type and (
+            body_decoded or body_encoding in ("", "identity")
+        ):
             req["postData"]["params"] = [
                 {"name": k, "value": v}
                 for k, v in parse_qsl(body_text, keep_blank_values=True)
@@ -449,13 +492,14 @@ def parse_raw_response(raw, decode_budget=None):
         "text": "",
     }
     if body_bytes:
-        decoded, saved = _maybe_decompress(body_bytes, headers, decode_budget)
+        decoded, applied = _maybe_decompress(body_bytes, headers, decode_budget)
         # content.size is the decoded length; compression reports bytes
-        # saved and is only emitted when positive (tiny incompressible
-        # payloads decode larger than their wire size)
+        # saved and is only emitted when a decode actually happened and
+        # saved space (tiny incompressible payloads decode larger than
+        # their wire size)
         content["size"] = len(decoded)
-        if saved > 0:
-            content["compression"] = saved
+        if applied and len(decoded) - len(body_bytes) > 0:
+            content["compression"] = len(decoded) - len(body_bytes)
         try:
             content["text"] = decoded.decode("utf-8")
         except UnicodeDecodeError:
@@ -525,25 +569,37 @@ def _unwrap_export(data):
     return data
 
 
+def _same_source_and_output(input_path: Path, output_path: Path) -> bool:
+    """True when the output names the same file as the input export —
+    by resolved path (covers symlinks) or by inode (covers hardlinks)."""
+    if input_path.resolve() == output_path.resolve():
+        return True
+    try:
+        return os.path.samefile(input_path, output_path)
+    except OSError:
+        return False
+
+
 def caido_to_har(input_path: Path, output_path: Path, max_decoded_mb=None):
     if max_decoded_mb is None:
         max_decoded_mb = _DEFAULT_MAX_DECODED_MB
-    if input_path.resolve() == output_path.resolve():
-        raise click.ClickException(
+    if _same_source_and_output(input_path, output_path):
+        raise ValueError(
             f"Output path ({output_path}) must differ from the input export "
             f"({input_path}) — refusing to overwrite the source export."
         )
     try:
-        with input_path.open("r", encoding="utf-8") as f:
+        # utf-8-sig transparently accepts a UTF-8 BOM if one is present
+        with input_path.open("r", encoding="utf-8-sig") as f:
             caido_data = json.load(f)
     except UnicodeDecodeError as e:
-        raise click.ClickException(f"Input is not valid UTF-8 text: {e}") from e
+        raise ValueError(f"Input is not valid UTF-8 text: {e}") from e
     except json.JSONDecodeError as e:
-        raise click.ClickException(f"Input is not valid JSON: {e}") from e
+        raise ValueError(f"Input is not valid JSON: {e}") from e
 
     caido_data = _unwrap_export(caido_data)
     if not isinstance(caido_data, list):
-        raise click.ClickException(
+        raise ValueError(
             "Input is not a Caido export: expected a JSON array of entries "
             f"(got {type(caido_data).__name__})."
         )
@@ -565,6 +621,13 @@ def caido_to_har(input_path: Path, output_path: Path, max_decoded_mb=None):
         if isinstance(is_tls, str):
             # string forms coerce like booleans, not like bare truthiness
             is_tls = is_tls.strip().lower() not in ("false", "0", "no", "off", "")
+        elif isinstance(is_tls, int):
+            # plain 0/1 numbers mean false/true
+            is_tls = bool(is_tls)
+        else:
+            # None / containers / other garbage: the documented TLS
+            # default, so scheme and port metadata stay consistent
+            is_tls = True
         try:
             port = int(item.get("port") or (443 if is_tls else 80))
         except (TypeError, ValueError):
@@ -609,7 +672,7 @@ def caido_to_har(input_path: Path, output_path: Path, max_decoded_mb=None):
             continue
 
         try:
-            har_req = parse_raw_request(raw_req, host, is_tls, port, path)
+            har_req = parse_raw_request(raw_req, host, is_tls, port, path, decode_budget)
             har_resp = parse_raw_response(raw_resp, decode_budget)
         except Exception as e:
             try:
@@ -638,7 +701,7 @@ def caido_to_har(input_path: Path, output_path: Path, max_decoded_mb=None):
 
     if decode_budget.denied:
         click.echo(
-            f"[WARN] Cumulative decompressed response data exceeded the "
+            f"[WARN] Cumulative decompressed body data exceeded the "
             f"{max_decoded_mb} MiB cap (--max-decoded); "
             f"{decode_budget.denied} compressed body/bodies were kept as "
             f"wire bytes.",
@@ -656,14 +719,31 @@ def caido_to_har(input_path: Path, output_path: Path, max_decoded_mb=None):
         }
     }
 
+    total_skipped = skipped_missing + skipped_error
+    if not entries and total_skipped:
+        # A total conversion failure must not destroy a previously good
+        # HAR: nothing is written and the CLI reports failure.
+        return {
+            "written": 0,
+            "skipped_missing": skipped_missing,
+            "skipped_error": skipped_error,
+        }
+
     if output_path.parent and not output_path.parent.exists():
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with output_path.open("w", encoding="utf-8") as f:
-        json.dump(har, f, indent=2)
+    # Atomic write: a crash mid-dump cannot leave a partial HAR on disk,
+    # and a failed run cannot clobber the previous output.
+    tmp_out = output_path.with_name(output_path.name + ".tmp")
+    try:
+        with tmp_out.open("w", encoding="utf-8") as f:
+            json.dump(har, f, indent=2)
+        os.replace(tmp_out, output_path)
+    except BaseException:
+        tmp_out.unlink(missing_ok=True)
+        raise
 
     click.echo(f"Wrote {len(entries)} entries to {output_path}")
-    total_skipped = skipped_missing + skipped_error
     if total_skipped:
         click.echo(
             f"Skipped {total_skipped} entries "
@@ -699,25 +779,34 @@ def caido_to_har(input_path: Path, output_path: Path, max_decoded_mb=None):
     "--strict",
     "strict",
     is_flag=True,
-    help="Exit with code 2 if any entries were skipped.",
+    help="Exit with code 3 if any entries were skipped.",
 )
 @click.option(
     "--max-decoded",
     "max_decoded_mb",
     type=click.IntRange(min=0),
     default=_DEFAULT_MAX_DECODED_MB,
-    help="Cap on cumulative decompressed response bytes for the whole run, "
-    "in MiB. Bodies beyond the cap keep their wire bytes.",
+    help="Cap on cumulative decompressed bytes for the whole run (request "
+    "and response bodies), in MiB. Bodies beyond the cap keep their wire "
+    "bytes. 0 disables decompression.",
 )
 def cli(input_path: Path, output_path: Path, strict, max_decoded_mb):
     """Convert Caido JSON export to HAR file."""
-    summary = caido_to_har(input_path, output_path, max_decoded_mb)
+    try:
+        summary = caido_to_har(input_path, output_path, max_decoded_mb)
+    except ValueError as e:
+        # input-validation failures surface as clean CLI errors (exit 1)
+        raise click.ClickException(str(e))
     total_skipped = summary["skipped_missing"] + summary["skipped_error"]
     if strict and total_skipped > 0:
-        sys.exit(2)
+        # exit 3, distinct from click's own usage-error exit 2
+        sys.exit(3)
     if summary["written"] == 0 and total_skipped > 0:
         # a total conversion failure must not look like success in pipelines
-        click.echo("[ERROR] No entries could be converted; see warnings above")
+        click.echo(
+            "[ERROR] No entries could be converted; no HAR written "
+            "(see warnings above)"
+        )
         sys.exit(1)
 
 

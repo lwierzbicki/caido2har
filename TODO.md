@@ -117,3 +117,62 @@ failure-mode/UX gaps (all verified by execution before fixing):
   skipped) exited 0, which pipelines read as success. It now exits 1 with
   an explicit message; `--strict` keeps its documented exit-2 contract, and
   a valid empty export (`[]`) still exits 0.
+
+## Post-audit notes (2026-10-04, fourth audit)
+
+Fixed in 0.8 — two real bugs, three data-quality gaps, and a round of
+consistency/polish fixes (all verified by execution before fixing, all
+covered by new tests):
+
+- **Hardlink overwrite bypass:** the same-path guard compared resolved
+  paths only, so `-i export.json -o hardlink-to-export` wrote the HAR
+  through the shared inode and destroyed the source export. The guard now
+  also checks `os.path.samefile()` (same inode) and refuses.
+- **Exit-code contract:** click usage errors exit 2 by click's own
+  convention, colliding with `--strict`'s documented exit 2 (and the
+  README wrongly claimed usage errors exit 1). `--strict` now exits 3 and
+  the exit codes are documented accurately: 0 success, 1 invalid
+  input / nothing converted, 2 usage error, 3 strict skips.
+- **Failed runs clobbered the previous HAR:** a zero-converted run wrote an
+  empty-entries HAR over any existing output before exiting 1. Nothing is
+  written when no entry converted (an existing output stays untouched),
+  and successful runs write atomically (temp file + `os.replace`), so a
+  crash can no longer leave a partial HAR.
+- **Numeric-string `created_at` silently became 1970:**
+  `"1755348935446"` (epoch ms as a string) fell through to the epoch
+  default. Numeric strings of 10+ digits now coerce through the numeric
+  path (seconds < 1e12, milliseconds above).
+- **Compressed request bodies were mangled:** `Content-Encoding: gzip`
+  request bodies decoded to replacement-character garbage in
+  `postData.text` with no params. Request bodies now decompress through
+  the same guarded path as responses (per-body cap + cumulative budget);
+  params are parsed from the decoded form data. Bodies under unsupported
+  codings (`br`, `zstd`) or failed decodes stay wire bytes with no params.
+- **LF-only chunked framing not de-chunked:** the chunk-size regex
+  required CRLF, so an LF-only message claiming `Transfer-Encoding:
+  chunked` kept chunk-size garbage in `content.text`. Both terminators are
+  now accepted, matching the tool's LF message support.
+- **Trailing garbage after deflate/gzip streams was silently dropped:**
+  decoding stopped at the stream terminator and discarded the tail. Such
+  bodies are now kept as wire bytes (same conservative fallback as
+  truncated streams); concatenated gzip members still decode in sequence.
+- **`startedDateTime` normalization:** lowercase `z` suffixes are
+  normalized to `Z` (RFC 3339 requires the uppercase form). Date-only and
+  timezone-naive strings still pass through verbatim (valid ISO 8601).
+- **`is_tls` garbage:** `None`/`[]`/`{}` flipped the scheme via bare
+  truthiness (producing e.g. `http://host:443/`). Non-bool non-string
+  values now default to TLS; plain ints `0`/`1` coerce to `false`/`true`.
+- **Garbage `host` metadata** (numbers, containers) was stringified into
+  the URL (`https://{'evil': True}/`). Only real host strings are used;
+  everything else falls back to the `Host` header.
+- **UTF-8 BOM input** failed JSON parsing; the input is now read as
+  `utf-8-sig` and a BOM is transparently accepted.
+- **Packaging/hygiene:** Python 3.14 classifier added, GitHub Actions CI
+  workflow running the test suite across Python versions added, the core
+  `caido_to_har()` now raises `ValueError` instead of `click.ClickException`
+  (the CLI wraps them — the conversion core is no longer coupled to the
+  CLI framework).
+
+Remaining open items are unchanged: verify transfer/content decoding and
+HTTP/2 serialization against live Caido, the CONNECT scheme residual
+described above, and the missing features at the top of this file.

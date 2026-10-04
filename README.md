@@ -43,16 +43,18 @@ caido2har -i export.json -o output.har
 | Flag | Description |
 |------|-------------|
 | `-i / --input` | Path to Caido JSON export |
-| `-o / --output` | Path to write the HAR file (must differ from the input) |
-| `--max-decoded` | Cap on cumulative decompressed response bytes for the whole run, in MiB (default 2048). Bodies beyond the cap keep their wire bytes |
-| `--strict` | Exit with code 2 if any entries were skipped |
+| `-o / --output` | Path to write the HAR file (must differ from the input — by path, symlink, or hardlink) |
+| `--max-decoded` | Cap on cumulative decompressed bytes (request and response bodies) for the whole run, in MiB (default 2048). Bodies beyond the cap keep their wire bytes; `0` disables decompression |
+| `--strict` | Exit with code 3 if any entries were skipped |
 | `--version` | Show the tool version and exit |
 
 Entries with missing or unparseable request/response blobs are skipped with a
 warning on stderr; all other entries are written normally. Exit codes: `0`
-success (including a valid empty export), `1` usage error, invalid input, a
-refused in-place overwrite, or nothing converted at all, `2` `--strict` with
-skipped entries.
+success (including a valid empty export), `1` invalid input, a refused
+in-place overwrite, or nothing converted at all (nothing is written in that
+case — an existing output file is left untouched), `2` CLI usage error
+(click's own convention: bad flags, missing options, out-of-range values),
+`3` `--strict` with skipped entries.
 
 ## Caido export format
 
@@ -86,11 +88,14 @@ traffic table). Each object contains base64-encoded raw HTTP traffic
 Notes:
 
 - `created_at` is epoch **milliseconds** (converted to HAR's ISO 8601
-  `startedDateTime`)
+  `startedDateTime`); epoch seconds/milliseconds serialized as numeric
+  strings are coerced through the same path
 - The official export has no `response.duration`; `timings.wait` is computed
   from the request/response `created_at` delta. Exports that do carry a
   `duration`/`time`/`time_ms` field use it directly.
-- Hand-made files using ISO 8601 `created_at` strings still work
+- Hand-made files using ISO 8601 `created_at` strings still work (a
+  lowercase `z` suffix is normalized to `Z`; date-only and timezone-naive
+  strings pass through as-is, being valid ISO 8601)
 
 The resulting HAR can be loaded into browser DevTools, processed with `jq`, or
 piped into a HAR extractor such as
@@ -99,22 +104,27 @@ disk.
 
 ## Features
 
-- Handles both `\r\n` and `\n` line endings
+- Handles both `\r\n` and `\n` line endings (headers, head/body split, and
+  chunked framing)
 - Decodes base64-encoded request/response blobs (strict validation — corrupt
-  blobs are skipped with a warning, never silently mangled)
+  blobs are skipped with a warning, never silently mangled); UTF-8 BOM
+  prefixed exports are accepted
 - Malformed entry fields never crash a conversion: non-dict `response`
   values are skipped like missing payloads, `created_at` values that are
-  not a number or a valid ISO 8601 string (including `NaN`/`Infinity`,
-  bools, and garbage strings) fall back to the epoch default, and garbage
-  `duration`/`time`/`time_ms` values fall through to the next timing source
+  not a number, a numeric string, or a valid ISO 8601 string (including
+  `NaN`/`Infinity`, bools, and garbage strings) fall back to the epoch
+  default, and garbage `duration`/`time`/`time_ms` values fall through to
+  the next timing source
 - Reconstructs the URL from scheme/TLS, host, and the request-line path (query
   string preserved without duplication); absolute-form request lines
   (`GET http://host/x`) are used as-is, and CONNECT authority-form takes its
   `host:port` from the request line
-- `is_tls` string forms (`"false"`, `"0"`, …) coerce like booleans, not like
-  bare truthiness
+- `is_tls` string forms (`"false"`, `"0"`, …) coerce like booleans; plain
+  `0`/`1` numbers coerce to `false`/`true`; other garbage (`null`,
+  containers) defaults to TLS so scheme and port stay consistent
 - Normalizes `Host` header ports and IPv6 hosts (no `:8080:8080` or
-  unbracketed `::1` in URLs)
+  unbracketed `::1` in URLs); non-string host metadata falls back to the
+  `Host` header instead of being stringified into the URL
 - Parses `Cookie:` headers into `request.cookies` and `Set-Cookie:` headers into
   `response.cookies` (`path`/`domain`/`expires`/`httpOnly`/`secure`)
 - Joins obs-fold header continuation lines (RFC 7230 §3.2.4)
@@ -128,22 +138,31 @@ disk.
 - Binary response bodies that fail UTF-8 decoding are emitted base64-encoded
   with `content.encoding: "base64"` (per HAR 1.2) so bytes survive round-trips
 - Chunked bodies (`Transfer-Encoding: chunked`) are de-chunked when the
-  framing validates
-- Decompresses `gzip`/`x-gzip`/`deflate` response bodies after de-chunking
-  (`content.size` becomes the decompressed length and `content.compression`
-  the bytes saved); unsupported codings (`br`, `zstd`) or bytes that fail to
-  decode are kept untouched
+  framing validates (CRLF or LF terminators)
+- Decompresses `gzip`/`x-gzip`/`deflate` bodies — responses **and**
+  requests — after de-chunking (`content.size` becomes the decompressed
+  length and `content.compression` the bytes saved; `bodySize`/`postData`
+  stay the wire size); compressed streams that end early or carry
+  trailing garbage, or bytes under an unsupported coding (`br`, `zstd`)
+  or that fail to decode, are kept untouched
 - Decompression is capped at 1 GiB per body and 2048 MiB (configurable via
   `--max-decoded`) of cumulative decoded output per run (zip-bomb guards) —
   decodes beyond either cap keep the wire bytes untouched instead of
   exhausting memory; `content.compression` is only reported when positive
 - Populates `postData.params` for `application/x-www-form-urlencoded`
-  request bodies (blank values kept); bodies carrying a `Content-Encoding`
-  yield no params, since compressed wire bytes are not form data
+  request bodies (blank values kept) — from unencoded, `identity`, or
+  successfully decompressed bodies; bodies under an unsupported or failed
+  `Content-Encoding` yield no params, since wire bytes are not form data
 - Computes `headersSize` (request and response) from the raw message bytes
 - Populates `response.redirectURL` from `Location` headers
 - Unwraps wrapped input roots (`{"data": {"requests": {"nodes": [...]}}}`);
   invalid or non-array input fails with a clear message
+- Refuses to write over the input export — by path, symlink, or hardlink —
+  and writes the output atomically (temp file + rename), so a crash cannot
+  leave a partial HAR behind
+- A run that converts nothing writes no output at all and exits `1`, so a
+  failed conversion can never clobber the previous HAR or look like
+  success in a pipeline
 
 ## Requirements
 
@@ -161,10 +180,11 @@ python -m pytest tests/
 
 - The entire JSON export is loaded into memory — not suited to very large exports
 - No stdin/stdout support, filtering, or multi-file merge yet (see `TODO.md`)
-- Binary **request** bodies fall back to replacement characters — HAR 1.2
-  defines no `encoding` field for `postData` (responses are handled via base64)
-- `br`/`zstd` response codings are not decompressed (bodies are kept as
-  received, base64 in `content.text` when binary)
+- Request bodies that use unsupported codings (`br`, `zstd`) or fail to
+  decode fall back to replacement characters — HAR 1.2 defines no
+  `encoding` field for `postData` (responses are handled via base64)
+- Date-only and timezone-naive ISO `created_at` strings pass through
+  verbatim (valid ISO 8601, but not full UTC datetimes)
 - De-chunking and content decoding are gated on the `Transfer-Encoding` /
   `Content-Encoding` headers plus strict validation of the actual bytes;
   behavior against live chunked or compressed exports should be verified

@@ -1,6 +1,7 @@
 import base64
 import gzip
 import json
+import os
 import sys
 import zlib
 from datetime import datetime
@@ -180,17 +181,34 @@ class TestParseRawRequest:
         req = parse_raw_request(b64(raw), "x", True, 443, "/")
         assert req["postData"]["params"] == []
 
-    # Compressed urlencoded bodies are wire bytes, not parseable form data
-    def test_urlencoded_params_not_parsed_from_compressed_body(self):
+    # Bodies with unsupported codings stay wire bytes — no params, no decode
+    def test_urlencoded_params_not_parsed_from_unsupported_coding_body(self):
+        blob = b"\x2b\x00br-compressed-ish\x00\x01"
         raw = (
             b"POST /api/login HTTP/1.1\r\nHost: x.com\r\n"
             b"Content-Type: application/x-www-form-urlencoded\r\n"
-            b"Content-Encoding: gzip\r\n\r\n" + gzip.compress(b"user=alice&pass=secret")
+            b"Content-Encoding: br\r\n\r\n" + blob
         )
         req = parse_raw_request(b64(raw), "x.com", True, 443, "/api/login")
         assert req["postData"]["params"] == []
-        assert req["postData"]["text"] != "user=alice&pass=secret"
-        assert req["postData"]["mimeType"] == "application/x-www-form-urlencoded"
+        assert req["bodySize"] == len(blob)
+
+    # Compressed request bodies decode like responses: params come from
+    # the decoded form data, bodySize stays the wire size
+    def test_gzip_urlencoded_request_body_decoded_and_params_parsed(self):
+        gz = gzip.compress(b"user=alice&pass=secret")
+        raw = (
+            b"POST /api/login HTTP/1.1\r\nHost: x.com\r\n"
+            b"Content-Type: application/x-www-form-urlencoded\r\n"
+            b"Content-Encoding: gzip\r\n\r\n" + gz
+        )
+        req = parse_raw_request(b64(raw), "x.com", True, 443, "/api/login")
+        assert req["postData"]["text"] == "user=alice&pass=secret"
+        assert req["postData"]["params"] == [
+            {"name": "user", "value": "alice"},
+            {"name": "pass", "value": "secret"},
+        ]
+        assert req["bodySize"] == len(gz)
 
     def test_urlencoded_params_parsed_with_identity_encoding(self):
         raw = (
@@ -216,6 +234,13 @@ class TestParseRawRequest:
     def test_host_from_host_header_when_caido_host_missing(self):
         req = parse_raw_request(b64(REQ_BYTES), None, True, 443, "/")
         assert "example.com" in req["url"]
+
+    # Garbage host metadata (numbers, containers) is not str()-ed into
+    # the URL — it falls back to the Host header like a missing host
+    def test_host_garbage_falls_back_to_host_header(self):
+        for bad in (12345, {"evil": True}, ["h"], True):
+            req = parse_raw_request(b64(REQ_BYTES), bad, True, 443, "/")
+            assert req["url"].startswith("https://example.com/")
 
     # Error cases
     def test_malformed_base64_raises(self):
@@ -418,6 +443,18 @@ class TestParseRawResponse:
         resp = parse_raw_response(b64(raw))
         assert resp["content"]["text"] == "abc"
 
+    # LF-only framing de-chunks like CRLF framing (matches the tool's
+    # LF-only message support)
+    def test_lf_only_chunked_response_dechunked(self):
+        raw = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            b"5\nhello\n0\n\n"
+        )
+        resp = parse_raw_response(b64(raw))
+        assert resp["content"]["text"] == "hello"
+        assert resp["bodySize"] == 5
+
     def test_crlf_body_preserved_as_bytes(self):
         # Body containing \r\n must not lose bytes due to line-joining
         body = b"line1\r\nline2\r\nline3"
@@ -581,6 +618,27 @@ class TestResponseDecompression:
         assert resp["content"]["text"] == "ab"
         assert resp["bodySize"] == len(gz)
 
+    # Streams with trailing garbage are kept as wire bytes, never
+    # silently truncated to a clean prefix
+    def test_gzip_trailing_garbage_kept_untouched(self):
+        blob = gzip.compress(b"real payload") + b"TRAILING"
+        resp = self._resp(b"gzip", blob)
+        assert base64.b64decode(resp["content"]["text"]) == blob
+        assert "compression" not in resp["content"]
+
+    def test_deflate_trailing_garbage_kept_untouched(self):
+        blob = zlib.compress(b"real payload") + b"TRAILING"
+        resp = self._resp(b"deflate", blob)
+        assert base64.b64decode(resp["content"]["text"]) == blob
+        assert "compression" not in resp["content"]
+
+    # Concatenated gzip members (a multi-member gzip file) decode in
+    # sequence
+    def test_gzip_multi_member_decompressed(self):
+        blob = gzip.compress(b"member-one ") + gzip.compress(b"member-two")
+        resp = self._resp(b"gzip", blob)
+        assert resp["content"]["text"] == "member-one member-two"
+
 
 # ---------------------------------------------------------------------------
 # headersSize — computed from raw message bytes (head section + boundary)
@@ -666,13 +724,22 @@ class TestCaidoToHar:
         assert har["log"]["entries"][0]["startedDateTime"] == "1970-01-01T00:00:00Z"
 
     def test_missing_raw_skipped_not_crash(self, tmp_path, capsys):
-        har = self._run(tmp_path, [self._entry(raw="")])
-        assert har["log"]["entries"] == []
+        inp = tmp_path / "in.json"
+        out = tmp_path / "out.har"
+        inp.write_text(json.dumps([self._entry(raw="")]))
+        summary = caido_to_har(inp, out)
+        assert summary == {"written": 0, "skipped_missing": 1, "skipped_error": 0}
+        # nothing converted -> nothing written (no empty HAR on disk)
+        assert not out.exists()
         assert "WARN" in capsys.readouterr().err
 
     def test_missing_response_raw_skipped(self, tmp_path, capsys):
-        har = self._run(tmp_path, [self._entry(response={})])
-        assert har["log"]["entries"] == []
+        inp = tmp_path / "in.json"
+        out = tmp_path / "out.har"
+        inp.write_text(json.dumps([self._entry(response={})]))
+        summary = caido_to_har(inp, out)
+        assert summary["written"] == 0
+        assert not out.exists()
         assert "WARN" in capsys.readouterr().err
 
     def test_malformed_base64_skipped_others_kept(self, tmp_path):
@@ -711,8 +778,12 @@ class TestCaidoToHar:
     def test_non_dict_response_skipped_not_crash(self, tmp_path):
         # truthy garbage in `response` used to raise AttributeError mid-run
         for bad in ("not a dict", 123, [{"raw": "x"}], True):
-            har = self._run(tmp_path, [self._entry(response=bad)])
-            assert har["log"]["entries"] == []
+            inp = tmp_path / "in.json"
+            out = tmp_path / "out.har"
+            inp.write_text(json.dumps([self._entry(response=bad)]))
+            summary = caido_to_har(inp, out)
+            assert summary["written"] == 0
+            assert not out.exists()
 
     def test_out_of_range_created_at_falls_back_to_epoch(self, tmp_path):
         # microseconds / year > 9999 / huge ints used to raise ValueError
@@ -785,6 +856,27 @@ class TestCaidoToHar:
         har = self._run(tmp_path, [self._entry(created_at="2024-06-01")])
         assert har["log"]["entries"][0]["startedDateTime"] == "2024-06-01"
 
+    # RFC 3339 requires an uppercase Z; lowercase 'z' is normalized
+    def test_lowercase_z_suffix_normalized(self, tmp_path):
+        har = self._run(tmp_path, [self._entry(created_at="2024-06-01T12:00:00z")])
+        assert har["log"]["entries"][0]["startedDateTime"] == "2024-06-01T12:00:00Z"
+
+    # Epoch seconds/milliseconds serialized as strings are coerced,
+    # not silently dropped to the epoch default
+    def test_numeric_string_created_at_ms_coerced(self, tmp_path):
+        har = self._run(tmp_path, [self._entry(created_at="1755348935446")])
+        assert har["log"]["entries"][0]["startedDateTime"] == "2025-08-16T12:55:35.446Z"
+
+    def test_numeric_string_created_at_seconds_coerced(self, tmp_path):
+        har = self._run(tmp_path, [self._entry(created_at="1755348935")])
+        assert har["log"]["entries"][0]["startedDateTime"] == "2025-08-16T12:55:35.000Z"
+
+    def test_short_numeric_string_created_at_still_epoch(self, tmp_path):
+        # "0"/"123" are not epoch-shaped timestamps — they stay garbage
+        for bad in ("0", "123", "2026"):
+            har = self._run(tmp_path, [self._entry(created_at=bad)])
+            assert har["log"]["entries"][0]["startedDateTime"] == "1970-01-01T00:00:00Z"
+
     # is_tls string forms coerce like booleans, not like bare truthiness
     def test_is_tls_false_string_coerced_to_http(self, tmp_path):
         e = self._entry(is_tls="false", port=80)
@@ -799,6 +891,19 @@ class TestCaidoToHar:
         e = self._entry(is_tls="", port=80)
         har = self._run(tmp_path, [e])
         assert har["log"]["entries"][0]["request"]["url"].startswith("http://")
+
+    # Non-bool is_tls garbage must not flip the scheme via bare
+    # truthiness — it defaults to TLS so scheme/port stay consistent
+    def test_is_tls_garbage_defaults_to_tls(self, tmp_path):
+        for bad in (None, [], {}, {"x": 1}):
+            e = self._entry(is_tls=bad)
+            har = self._run(tmp_path, [e])
+            assert har["log"]["entries"][0]["request"]["url"].startswith("https://example.com/")
+
+    def test_is_tls_zero_int_is_http(self, tmp_path):
+        e = self._entry(is_tls=0, port=80)
+        har = self._run(tmp_path, [e])
+        assert har["log"]["entries"][0]["request"]["url"].startswith("http://example.com/")
 
     def test_connect_port_from_request_line_wins_end_to_end(self, tmp_path):
         raw = b"CONNECT internal.host:8443 HTTP/1.1\r\nHost: internal.host:8443\r\n\r\n"
@@ -836,10 +941,48 @@ class TestCaidoToHar:
     def test_same_input_output_path_rejected(self, tmp_path):
         inp = tmp_path / "in.json"
         inp.write_text(json.dumps([self._entry()]))
-        with pytest.raises(click.ClickException, match="must differ"):
+        with pytest.raises(ValueError, match="must differ"):
             caido_to_har(inp, inp)
         # the source export is left untouched
         assert "raw" in json.loads(inp.read_text())[0]
+
+    # A hardlinked output names the same inode as the source export —
+    # writing through it would destroy the source
+    def test_hardlink_output_rejected(self, tmp_path):
+        inp = tmp_path / "in.json"
+        inp.write_text(json.dumps([self._entry()]))
+        linked = tmp_path / "out.har"
+        os.link(inp, linked)
+        with pytest.raises(ValueError, match="must differ"):
+            caido_to_har(inp, linked)
+        # the source export (and its hardlink) are left untouched
+        assert "raw" in json.loads(inp.read_text())[0]
+        assert "raw" in json.loads(linked.read_text())[0]
+
+    # A run that converts nothing must leave any previous HAR alone
+    def test_all_skipped_leaves_existing_output_intact(self, tmp_path):
+        inp = tmp_path / "in.json"
+        out = tmp_path / "out.har"
+        out.write_text('{"previous": true}')
+        inp.write_text(json.dumps([self._entry(raw="")]))
+        summary = caido_to_har(inp, out)
+        assert summary["written"] == 0
+        assert out.read_text() == '{"previous": true}'
+
+    # The write is atomic: no .tmp sibling survives a successful run
+    def test_no_temp_file_left_behind(self, tmp_path):
+        self._run(tmp_path, [self._entry()])
+        assert (tmp_path / "out.har").exists()
+        assert not (tmp_path / "out.har.tmp").exists()
+
+    # UTF-8 BOM prefixed exports convert instead of failing JSON parse
+    def test_bom_input_converted(self, tmp_path):
+        inp = tmp_path / "in.json"
+        inp.write_bytes(b"\xef\xbb\xbf" + json.dumps([self._entry()]).encode())
+        out = tmp_path / "out.har"
+        caido_to_har(inp, out)
+        har = json.loads(out.read_text())
+        assert len(har["log"]["entries"]) == 1
 
     # Fixture-based round-trip
     def test_fixture_round_trip(self, tmp_path):
@@ -983,15 +1126,15 @@ class TestInputRobustness:
         assert len(har["log"]["entries"]) == 1
 
     def test_non_list_root_raises_clean_error(self, tmp_path):
-        with pytest.raises(click.ClickException, match="not a Caido export"):
+        with pytest.raises(ValueError, match="not a Caido export"):
             self._run(tmp_path, {"foo": "bar"})
 
     def test_scalar_root_raises_clean_error(self, tmp_path):
-        with pytest.raises(click.ClickException, match="not a Caido export"):
+        with pytest.raises(ValueError, match="not a Caido export"):
             self._run(tmp_path, '"just a string"')
 
     def test_invalid_json_raises_clean_error(self, tmp_path):
-        with pytest.raises(click.ClickException, match="not valid JSON"):
+        with pytest.raises(ValueError, match="not valid JSON"):
             self._run(tmp_path, "this is not json")
 
     def test_non_object_entries_skipped(self, tmp_path, capsys):
@@ -1029,12 +1172,13 @@ class TestCli:
         bad = dict(good, id="b1", raw="!!!not-base64!!!")
         return [good, bad]
 
-    def test_strict_flag_nonzero_exit_when_skipped(self, tmp_path):
+    def test_strict_flag_exit_three_when_skipped(self, tmp_path):
         inp = self._write_input(tmp_path, self._entries_with_one_bad())
         result = CliRunner().invoke(
             cli, ["-i", str(inp), "-o", str(tmp_path / "out.har"), "--strict"]
         )
-        assert result.exit_code == 2
+        # exit 3, distinct from click's usage-error exit 2
+        assert result.exit_code == 3
 
     def test_default_exit_zero_when_skipped(self, tmp_path):
         inp = self._write_input(tmp_path, self._entries_with_one_bad())
@@ -1084,13 +1228,20 @@ class TestCli:
         assert result.exit_code == 1
         assert "No entries" in result.output
 
-    def test_all_entries_skipped_strict_exits_two(self, tmp_path):
-        # --strict keeps its documented exit-2 contract even on total failure
+    def test_all_entries_skipped_strict_exits_three(self, tmp_path):
+        # --strict keeps its exit-3 contract even on total failure
         inp = self._write_input(tmp_path, self._all_bad_entries())
         result = CliRunner().invoke(
             cli, ["-i", str(inp), "-o", str(tmp_path / "out.har"), "--strict"]
         )
+        assert result.exit_code == 3
+
+    # Pin the exit-code contract: click usage errors exit 2 (its own
+    # convention), distinct from --strict's 3 and invalid input's 1
+    def test_usage_error_exits_two(self, tmp_path):
+        result = CliRunner().invoke(cli, ["-o", str(tmp_path / "out.har")])
         assert result.exit_code == 2
+        assert "Missing option" in result.output
 
     def test_empty_export_exits_zero(self, tmp_path):
         # an empty array is a valid (empty) export, not an error
@@ -1108,6 +1259,28 @@ class TestCli:
         assert "must differ" in result.output
         # source export untouched
         assert "raw" in json.loads(inp.read_text())[0]
+
+    # A hardlinked output is the same file as the input (same inode,
+    # different path) — the CLI must refuse it too
+    def test_hardlink_output_cli_error(self, tmp_path):
+        inp = self._write_input(tmp_path, self._entries_with_one_bad()[:1])
+        linked = tmp_path / "out.har"
+        os.link(inp, linked)
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(linked)])
+        assert result.exit_code == 1
+        assert "must differ" in result.output
+        assert "raw" in json.loads(inp.read_text())[0]
+
+    # A zero-convert run exits 1 and leaves any existing HAR untouched
+    def test_all_entries_skipped_leaves_existing_output_intact(self, tmp_path):
+        inp = self._write_input(tmp_path, self._all_bad_entries())
+        out = tmp_path / "out.har"
+        out.write_text('{"previous": true}')
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(out)])
+        assert result.exit_code == 1
+        assert "No entries" in result.output
+        assert "no HAR written" in result.output
+        assert out.read_text() == '{"previous": true}'
 
     def test_max_decoded_zero_keeps_compressed_wire_bytes(self, tmp_path):
         gz = gzip.compress(b"hello compressed world")
