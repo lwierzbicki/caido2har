@@ -239,6 +239,23 @@ class TestParseRawRequest:
         req = parse_raw_request(b64(raw), "example.com", True, 8443, "/")
         assert req["url"] == "https://example.com:8443/"
 
+    # Authority-form carries the tunnel target host:port — the port in the
+    # request line wins over the entry's port metadata
+    def test_connect_port_from_request_line_wins(self):
+        raw = b"CONNECT internal.host:8443 HTTP/1.1\r\nHost: internal.host:8443\r\n\r\n"
+        req = parse_raw_request(b64(raw), "proxy.example.com", False, 8080, "/")
+        assert req["url"] == "http://internal.host:8443/"
+
+    def test_connect_without_port_uses_entry_port(self):
+        raw = b"CONNECT internal.host HTTP/1.1\r\nHost: internal.host\r\n\r\n"
+        req = parse_raw_request(b64(raw), "proxy.example.com", False, 8080, "/")
+        assert req["url"] == "http://internal.host:8080/"
+
+    def test_connect_ipv6_authority_port(self):
+        raw = b"CONNECT [::1]:8443 HTTP/1.1\r\nHost: [::1]:8443\r\n\r\n"
+        req = parse_raw_request(b64(raw), "proxy.example.com", False, 8080, "/")
+        assert req["url"] == "http://[::1]:8443/"
+
     # Host-header port must not produce a double :port in the URL
     def test_host_header_with_port_no_double_port(self):
         raw = b"GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n"
@@ -553,6 +570,17 @@ class TestResponseDecompression:
         assert base64.b64decode(resp["content"]["text"]) == truncated
         assert "compression" not in resp["content"]
 
+    # A gzip stream that decodes to fewer bytes than its wire size (tiny
+    # incompressible payloads) must not report negative "bytes saved"
+    def test_incompressible_gzip_no_negative_compression(self):
+        body = b"ab"
+        gz = gzip.compress(body)
+        resp = self._resp(b"gzip", gz)
+        assert "compression" not in resp["content"]
+        assert resp["content"]["size"] == len(body)
+        assert resp["content"]["text"] == "ab"
+        assert resp["bodySize"] == len(gz)
+
 
 # ---------------------------------------------------------------------------
 # headersSize — computed from raw message bytes (head section + boundary)
@@ -601,11 +629,11 @@ class TestCaidoToHar:
         e.update(overrides)
         return e
 
-    def _run(self, tmp_path, entries):
+    def _run(self, tmp_path, entries, **kwargs):
         inp = tmp_path / "in.json"
         out = tmp_path / "out.har"
         inp.write_text(json.dumps(entries))
-        caido_to_har(inp, out)
+        caido_to_har(inp, out, **kwargs)
         return json.loads(out.read_text())
 
     def test_round_trip_structure(self, tmp_path):
@@ -729,6 +757,89 @@ class TestCaidoToHar:
         e["response"]["duration"] = -999
         har = self._run(tmp_path, [e])
         assert har["log"]["entries"][0]["timings"]["wait"] == 132
+
+    # startedDateTime is a required HAR field: garbage strings, bools, and
+    # non-scalars must fall back to the epoch default, never leak through
+    def test_garbage_string_created_at_falls_back_to_epoch(self, tmp_path):
+        for bad in ("yesterday", "0", "not a date", "  "):
+            har = self._run(tmp_path, [self._entry(created_at=bad)])
+            assert har["log"]["entries"][0]["startedDateTime"] == "1970-01-01T00:00:00Z"
+
+    def test_bool_created_at_falls_back_to_epoch(self, tmp_path):
+        # bool is an int subclass; True used to become 1970-01-01T00:00:01.000Z
+        for bad in (True, False):
+            har = self._run(tmp_path, [self._entry(created_at=bad)])
+            assert har["log"]["entries"][0]["startedDateTime"] == "1970-01-01T00:00:00Z"
+
+    def test_non_scalar_created_at_falls_back_to_epoch(self, tmp_path):
+        for bad in ({"epoch": 123}, [1755348935446]):
+            har = self._run(tmp_path, [self._entry(created_at=bad)])
+            assert har["log"]["entries"][0]["startedDateTime"] == "1970-01-01T00:00:00Z"
+
+    # Valid ISO 8601 strings pass through verbatim (offsets included)
+    def test_iso_string_created_at_with_offset_preserved(self, tmp_path):
+        har = self._run(tmp_path, [self._entry(created_at="2024-06-01T12:00:00+05:00")])
+        assert har["log"]["entries"][0]["startedDateTime"] == "2024-06-01T12:00:00+05:00"
+
+    def test_iso_date_only_string_preserved(self, tmp_path):
+        har = self._run(tmp_path, [self._entry(created_at="2024-06-01")])
+        assert har["log"]["entries"][0]["startedDateTime"] == "2024-06-01"
+
+    # is_tls string forms coerce like booleans, not like bare truthiness
+    def test_is_tls_false_string_coerced_to_http(self, tmp_path):
+        e = self._entry(is_tls="false", port=80)
+        har = self._run(tmp_path, [e])
+        assert har["log"]["entries"][0]["request"]["url"].startswith("http://example.com/")
+
+    def test_is_tls_true_string_still_https(self, tmp_path):
+        har = self._run(tmp_path, [self._entry(is_tls="true")])
+        assert har["log"]["entries"][0]["request"]["url"].startswith("https://example.com/")
+
+    def test_is_tls_empty_string_coerced_to_http(self, tmp_path):
+        e = self._entry(is_tls="", port=80)
+        har = self._run(tmp_path, [e])
+        assert har["log"]["entries"][0]["request"]["url"].startswith("http://")
+
+    def test_connect_port_from_request_line_wins_end_to_end(self, tmp_path):
+        raw = b"CONNECT internal.host:8443 HTTP/1.1\r\nHost: internal.host:8443\r\n\r\n"
+        e = self._entry(raw=b64(raw), host="proxy.example.com", port=8080, is_tls=False)
+        har = self._run(tmp_path, [e])
+        assert har["log"]["entries"][0]["request"]["url"] == "http://internal.host:8443/"
+
+    # Cumulative decode budget: per-body caps alone let many small bombs
+    # accumulate in memory; a run-total cap keeps later bodies as wire bytes
+    def _gzip_response_entry(self, idx, body_len=600 * 1024):
+        gz = gzip.compress(b"A" * body_len)
+        e = self._entry(id=f"gz-{idx}")
+        e["response"]["raw"] = b64(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n" + gz)
+        return e
+
+    def test_cumulative_decode_budget_leaves_later_bodies_untouched(self, tmp_path, capsys):
+        entries = [self._gzip_response_entry(i) for i in range(3)]
+        har = self._run(tmp_path, entries, max_decoded_mb=1)
+        contents = [e["response"]["content"] for e in har["log"]["entries"]]
+        # first body decompresses within the 1 MiB run budget
+        assert contents[0]["text"] == "A" * (600 * 1024)
+        assert contents[0]["compression"] > 0
+        assert "encoding" not in contents[0]
+        # bodies beyond the budget keep their wire bytes
+        wire = gzip.compress(b"A" * (600 * 1024))
+        for c in contents[1:]:
+            assert "compression" not in c
+            assert c["encoding"] == "base64"
+            assert base64.b64decode(c["text"]) == wire
+            assert c["size"] == len(wire)
+        err = capsys.readouterr().err
+        assert "WARN" in err and "--max-decoded" in err
+
+    # Refuse to write the HAR over the input export — the source is evidence
+    def test_same_input_output_path_rejected(self, tmp_path):
+        inp = tmp_path / "in.json"
+        inp.write_text(json.dumps([self._entry()]))
+        with pytest.raises(click.ClickException, match="must differ"):
+            caido_to_har(inp, inp)
+        # the source export is left untouched
+        assert "raw" in json.loads(inp.read_text())[0]
 
     # Fixture-based round-trip
     def test_fixture_round_trip(self, tmp_path):
@@ -959,3 +1070,59 @@ class TestCli:
         )
         assert result.exit_code == 1
         assert "not valid JSON" in result.output
+
+    def _all_bad_entries(self):
+        good = self._entries_with_one_bad()[0]
+        return [dict(good, id="b1", raw="!!!not-base64!!!")]
+
+    # A run that converted nothing is a failure, not a silent success
+    def test_all_entries_skipped_exits_nonzero(self, tmp_path):
+        inp = self._write_input(tmp_path, self._all_bad_entries())
+        result = CliRunner().invoke(
+            cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")]
+        )
+        assert result.exit_code == 1
+        assert "No entries" in result.output
+
+    def test_all_entries_skipped_strict_exits_two(self, tmp_path):
+        # --strict keeps its documented exit-2 contract even on total failure
+        inp = self._write_input(tmp_path, self._all_bad_entries())
+        result = CliRunner().invoke(
+            cli, ["-i", str(inp), "-o", str(tmp_path / "out.har"), "--strict"]
+        )
+        assert result.exit_code == 2
+
+    def test_empty_export_exits_zero(self, tmp_path):
+        # an empty array is a valid (empty) export, not an error
+        inp = self._write_input(tmp_path, [])
+        result = CliRunner().invoke(
+            cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")]
+        )
+        assert result.exit_code == 0
+        assert "Wrote 0 entries" in result.output
+
+    def test_same_input_output_path_cli_error(self, tmp_path):
+        inp = self._write_input(tmp_path, self._entries_with_one_bad()[:1])
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(inp)])
+        assert result.exit_code == 1
+        assert "must differ" in result.output
+        # source export untouched
+        assert "raw" in json.loads(inp.read_text())[0]
+
+    def test_max_decoded_zero_keeps_compressed_wire_bytes(self, tmp_path):
+        gz = gzip.compress(b"hello compressed world")
+        e = self._entries_with_one_bad()[0]
+        e["response"]["raw"] = b64(
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n" + gz
+        )
+        inp = self._write_input(tmp_path, [e])
+        result = CliRunner().invoke(
+            cli,
+            ["-i", str(inp), "-o", str(tmp_path / "out.har"), "--max-decoded", "0"],
+        )
+        assert result.exit_code == 0
+        har = json.loads((tmp_path / "out.har").read_text())
+        c = har["log"]["entries"][0]["response"]["content"]
+        assert c["encoding"] == "base64"
+        assert base64.b64decode(c["text"]) == gz
+        assert "compression" not in c

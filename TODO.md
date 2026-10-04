@@ -67,8 +67,8 @@ Remaining open items (unchanged):
   Caido stores chunked responses as wire-format framing and compressed bodies
   as compressed bytes, or already decoded in `raw`. Current code only
   de-chunks when the `Transfer-Encoding: chunked` header is present AND the
-  body carries strictly valid chunked framing, and only decompresses when the
-  `Content-Encoding` bytes actually decode — so both storage shapes are
+  body carries strictly valid chunked framing, and only decompresses when
+  the `Content-Encoding` bytes actually decode — so both storage shapes are
   handled conservatively — but a live export would settle it. While at it,
   verify how HTTP/2 conversations are serialized into `raw`.
 
@@ -76,3 +76,44 @@ Remaining open items (unchanged):
   `postData`, so binary request bodies still use replacement characters.
   If fidelity matters for your pipeline, consider emitting a sidecar or
   extending HAR beyond spec.
+
+## Post-audit notes (2026-10-04, third audit)
+
+Fixed in 0.7 — four data-quality bugs, one resource guard, two
+failure-mode/UX gaps (all verified by execution before fixing):
+
+- **Garbage string `created_at` passed through verbatim** into the required
+  `startedDateTime` field ("yesterday", "0", …). Strings now pass through
+  only when they parse as ISO 8601 (probed with a `Z` → `+00:00` rewrite for
+  Python <3.11); everything else — garbage strings, bools (an `int`
+  subclass), non-scalars — falls back to the epoch default, matching the
+  original docstring's claim.
+- **CONNECT port discarded:** the authority-form request line carries the
+  tunnel target `host:port`, but only the host was used and the entry's
+  port metadata substituted. `_split_authority()` now returns the port too
+  and the request line wins when it has one (bracketed IPv6 handled).
+  Residual: the CONNECT URL *scheme* still derives from `is_tls`, which for
+  a cleartext client→proxy hop yields `http://` even when the tunnel target
+  is TLS — needs the live-Caido verification above to settle what `is_tls`
+  means for CONNECT rows.
+- **Negative `content.compression`** for incompressible payloads (a 2-byte
+  body gzip'd to 22 wire bytes reported `compression: -20`).
+  `content.size` is now always the decoded length; `compression` is only
+  emitted when positive.
+- **`is_tls` truthiness:** string forms like `"false"` were truthy →
+  `https://`. They now coerce like booleans (`"false"`/`"0"`/`"no"`/`"off"`
+  → plain HTTP).
+- **Per-body-only bomb guard:** the 1 GiB cap protected against a single
+  bomb but N entries × cap accumulated in memory (verified: 40 × 100 MiB
+  bombs in a ~13 MiB export peaked at 4.13 GiB RSS). A cumulative
+  `_DecodeBudget` now caps total decoded output per run (default 2048 MiB,
+  `--max-decoded` flag, `0` disables decompression); over-budget bodies
+  keep their wire bytes and a warning names the count. The same export now
+  peaks at ~2.2 GiB with 20/40 bodies left as wire bytes.
+- **In-place overwrite:** `-i file -o file` silently replaced the source
+  export with the HAR. Same-path (after symlink resolution) is now refused
+  with a clean error and the source is left intact.
+- **Silent total failure:** a run that converted zero entries (all
+  skipped) exited 0, which pipelines read as success. It now exits 1 with
+  an explicit message; `--strict` keeps its documented exit-2 contract, and
+  a valid empty export (`[]`) still exits 0.

@@ -14,17 +14,22 @@ from urllib.parse import urlsplit, parse_qsl
 
 import click
 
-__version__ = "0.6"
+__version__ = "0.7"
 
 
 def _to_iso_datetime(value):
     """Coerce Caido's created_at into an ISO 8601 string for HAR.
 
     Caido exports timestamps as epoch milliseconds (int); older exports
-    and hand-made files may carry ISO strings. Returns the epoch default
-    for missing or unparseable values (HAR requires a date string).
+    and hand-made files may carry ISO 8601 strings, which pass through
+    verbatim. Everything else — missing values, garbage strings, bools,
+    non-scalars, out-of-range or non-finite numbers — falls back to the
+    epoch default: startedDateTime is a required HAR field and must
+    always carry a valid date.
     """
     if value is None:
+        return "1970-01-01T00:00:00Z"
+    if isinstance(value, bool):  # before the int check: bool is an int subclass
         return "1970-01-01T00:00:00Z"
     if isinstance(value, (int, float)):
         try:
@@ -34,7 +39,17 @@ def _to_iso_datetime(value):
             # out-of-range years, NaN, infinities, or platform overflows
             return "1970-01-01T00:00:00Z"
         return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
-    return str(value)
+    if isinstance(value, str):
+        text = value.strip()
+        # Python <3.11 cannot parse the "Z" suffix, so probe with the
+        # equivalent numeric offset.
+        probe = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        try:
+            datetime.fromisoformat(probe)
+        except ValueError:
+            return "1970-01-01T00:00:00Z"
+        return text
+    return "1970-01-01T00:00:00Z"
 
 
 def decode_caido_raw(raw: str) -> bytes:
@@ -149,15 +164,32 @@ def _parse_response_cookies(headers: list) -> list:
     return cookies
 
 
+def _split_authority(value):
+    """Split 'host[:port]' (bracketed-IPv6 aware) into (host, port or None).
+
+    A present port is returned as int; absent or malformed ports yield
+    None so callers can fall back to their own metadata.
+    """
+    v = (value or "").strip()
+    if v.startswith("["):  # [::1] or [::1]:8080
+        end = v.find("]")
+        if end == -1:
+            return v, None
+        host, rest = v[1:end], v[end + 1:]
+        if rest.startswith(":") and rest[1:].isdigit():
+            return host, int(rest[1:])
+        return host, None
+    if v.count(":") == 1:  # host:port
+        host, _, port_text = v.rpartition(":")
+        if port_text.isdigit():
+            return host, int(port_text)
+        return host, None
+    return v, None  # bare host or raw (unbracketed) IPv6
+
+
 def _host_only(value: str) -> str:
     """Bare host from a Host header value or authority (drops ':port')."""
-    v = (value or "").strip()
-    if v.startswith("["):  # bracketed IPv6: [::1] or [::1]:8080
-        end = v.find("]")
-        return v[1:end] if end != -1 else v
-    if v.count(":") == 1:  # host:port
-        return v.rsplit(":", 1)[0]
-    return v  # bare host or raw (unbracketed) IPv6
+    return _split_authority(value)[0]
 
 
 def _build_url(scheme: str, host: str, port: int, url_path: str) -> str:
@@ -215,6 +247,29 @@ _SUPPORTED_CODINGS = {"gzip", "x-gzip", "deflate"}
 # wire bytes untouched, so a small compressed payload cannot exhaust memory.
 _MAX_DECODED_SIZE = 1024 * 1024 * 1024  # 1 GiB
 
+# Run-wide cap on cumulative decompressed output, in MiB. The per-body cap
+# alone cannot stop an export packed with many individually-small bombs that
+# accumulate in memory entry by entry.
+_DEFAULT_MAX_DECODED_MB = 2048
+
+
+class _DecodeBudget:
+    """Cumulative byte budget for decompressed response bodies across one
+    conversion. Bodies that would exceed the remaining budget keep their
+    wire bytes — the same conservative fallback as the per-body cap."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.used = 0
+        self.denied = 0
+
+    def spend(self, amount):
+        if amount > self.limit - self.used:
+            self.denied += 1
+            return False
+        self.used += amount
+        return True
+
 
 def _bounded_gzip_decompress(data: bytes) -> bytes:
     """gzip.decompress with a hard output cap (multi-member safe)."""
@@ -256,14 +311,15 @@ def _inflate(data: bytes) -> bytes:
         return _bounded_zlib_decompress(data, -15)
 
 
-def _maybe_decompress(body_bytes: bytes, headers: list):
+def _maybe_decompress(body_bytes: bytes, headers: list, decode_budget=None):
     """Decode Content-Encoding when every coding is one we support.
 
     Returns (decoded_bytes, bytes_saved). When the header is absent, uses
-    an unsupported coding (br, zstd, ...), the bytes fail to decode, or the
-    decoded size would exceed the decompression-bomb cap, the body is
-    returned untouched with 0 saved — e.g. exports where Caido already
-    stored the decoded body while keeping the header.
+    an unsupported coding (br, zstd, ...), the bytes fail to decode, the
+    decoded size would exceed the decompression-bomb cap, or the cumulative
+    decode_budget for the run is exhausted, the body is returned untouched
+    with 0 saved — e.g. exports where Caido already stored the decoded
+    body while keeping the header.
     """
     header_val = _get_header(headers, "content-encoding").strip().lower()
     if not header_val:
@@ -280,6 +336,8 @@ def _maybe_decompress(body_bytes: bytes, headers: list):
                 else _inflate(out)
             )
     except (zlib.error, OSError, EOFError, ValueError):
+        return body_bytes, 0
+    if decode_budget is not None and not decode_budget.spend(len(out)):
         return body_bytes, 0
     return out, len(out) - len(body_bytes)
 
@@ -312,8 +370,12 @@ def parse_raw_request(raw, host, is_tls, port, path):
         # Absolute-form request line (RFC 7230 §5.3.2): the URI is the URL.
         url = _path
     elif method == "CONNECT":
-        # Authority-form (§5.3.3): the request line carries host:port.
-        url = _build_url(scheme, _host_only(_path), port, "/")
+        # Authority-form (§5.3.3): the request line carries the tunnel
+        # target host:port; a port there wins over the entry metadata.
+        conn_host, conn_port = _split_authority(_path)
+        if conn_port is not None:
+            port = conn_port
+        url = _build_url(scheme, conn_host, port, "/")
     else:
         # Prefer _path from the request line (carries query string); fall
         # back to Caido's path field or "/" only for wildcard requests.
@@ -360,7 +422,7 @@ def parse_raw_request(raw, host, is_tls, port, path):
     return req
 
 
-def parse_raw_response(raw):
+def parse_raw_response(raw, decode_budget=None):
     data = decode_caido_raw(raw)
     head_bytes, body_bytes, sep_len = _split_head_body(data)
 
@@ -387,10 +449,12 @@ def parse_raw_response(raw):
         "text": "",
     }
     if body_bytes:
-        decoded, saved = _maybe_decompress(body_bytes, headers)
-        if saved:
-            # content.size is the decoded length; compression = bytes saved
-            content["size"] = len(decoded)
+        decoded, saved = _maybe_decompress(body_bytes, headers, decode_budget)
+        # content.size is the decoded length; compression reports bytes
+        # saved and is only emitted when positive (tiny incompressible
+        # payloads decode larger than their wire size)
+        content["size"] = len(decoded)
+        if saved > 0:
             content["compression"] = saved
         try:
             content["text"] = decoded.decode("utf-8")
@@ -461,7 +525,14 @@ def _unwrap_export(data):
     return data
 
 
-def caido_to_har(input_path: Path, output_path: Path):
+def caido_to_har(input_path: Path, output_path: Path, max_decoded_mb=None):
+    if max_decoded_mb is None:
+        max_decoded_mb = _DEFAULT_MAX_DECODED_MB
+    if input_path.resolve() == output_path.resolve():
+        raise click.ClickException(
+            f"Output path ({output_path}) must differ from the input export "
+            f"({input_path}) — refusing to overwrite the source export."
+        )
     try:
         with input_path.open("r", encoding="utf-8") as f:
             caido_data = json.load(f)
@@ -480,6 +551,7 @@ def caido_to_har(input_path: Path, output_path: Path):
     entries = []
     skipped_missing = 0
     skipped_error = 0
+    decode_budget = _DecodeBudget(max_decoded_mb * 1024 * 1024)
 
     for idx, item in enumerate(caido_data):
         if not isinstance(item, dict):
@@ -490,6 +562,9 @@ def caido_to_har(input_path: Path, output_path: Path):
         host = item.get("host")
         path = item.get("path") or "/"
         is_tls = item.get("is_tls", True)
+        if isinstance(is_tls, str):
+            # string forms coerce like booleans, not like bare truthiness
+            is_tls = is_tls.strip().lower() not in ("false", "0", "no", "off", "")
         try:
             port = int(item.get("port") or (443 if is_tls else 80))
         except (TypeError, ValueError):
@@ -535,7 +610,7 @@ def caido_to_har(input_path: Path, output_path: Path):
 
         try:
             har_req = parse_raw_request(raw_req, host, is_tls, port, path)
-            har_resp = parse_raw_response(raw_resp)
+            har_resp = parse_raw_response(raw_resp, decode_budget)
         except Exception as e:
             try:
                 raw_bytes = decode_caido_raw(raw_req)
@@ -560,6 +635,15 @@ def caido_to_har(input_path: Path, output_path: Path):
             "cache": {},
             "timings": timings,
         })
+
+    if decode_budget.denied:
+        click.echo(
+            f"[WARN] Cumulative decompressed response data exceeded the "
+            f"{max_decoded_mb} MiB cap (--max-decoded); "
+            f"{decode_budget.denied} compressed body/bodies were kept as "
+            f"wire bytes.",
+            err=True,
+        )
 
     har = {
         "log": {
@@ -617,11 +701,24 @@ def caido_to_har(input_path: Path, output_path: Path):
     is_flag=True,
     help="Exit with code 2 if any entries were skipped.",
 )
-def cli(input_path: Path, output_path: Path, strict):
+@click.option(
+    "--max-decoded",
+    "max_decoded_mb",
+    type=click.IntRange(min=0),
+    default=_DEFAULT_MAX_DECODED_MB,
+    help="Cap on cumulative decompressed response bytes for the whole run, "
+    "in MiB. Bodies beyond the cap keep their wire bytes.",
+)
+def cli(input_path: Path, output_path: Path, strict, max_decoded_mb):
     """Convert Caido JSON export to HAR file."""
-    summary = caido_to_har(input_path, output_path)
-    if strict and summary["skipped_missing"] + summary["skipped_error"] > 0:
+    summary = caido_to_har(input_path, output_path, max_decoded_mb)
+    total_skipped = summary["skipped_missing"] + summary["skipped_error"]
+    if strict and total_skipped > 0:
         sys.exit(2)
+    if summary["written"] == 0 and total_skipped > 0:
+        # a total conversion failure must not look like success in pipelines
+        click.echo("[ERROR] No entries could be converted; see warnings above")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

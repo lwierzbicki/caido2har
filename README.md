@@ -43,12 +43,16 @@ caido2har -i export.json -o output.har
 | Flag | Description |
 |------|-------------|
 | `-i / --input` | Path to Caido JSON export |
-| `-o / --output` | Path to write the HAR file |
+| `-o / --output` | Path to write the HAR file (must differ from the input) |
+| `--max-decoded` | Cap on cumulative decompressed response bytes for the whole run, in MiB (default 2048). Bodies beyond the cap keep their wire bytes |
 | `--strict` | Exit with code 2 if any entries were skipped |
 | `--version` | Show the tool version and exit |
 
 Entries with missing or unparseable request/response blobs are skipped with a
-warning on stderr; all other entries are written normally.
+warning on stderr; all other entries are written normally. Exit codes: `0`
+success (including a valid empty export), `1` usage error, invalid input, a
+refused in-place overwrite, or nothing converted at all, `2` `--strict` with
+skipped entries.
 
 ## Caido export format
 
@@ -99,12 +103,16 @@ disk.
 - Decodes base64-encoded request/response blobs (strict validation — corrupt
   blobs are skipped with a warning, never silently mangled)
 - Malformed entry fields never crash a conversion: non-dict `response`
-  values are skipped like missing payloads, out-of-range/`NaN`/`Infinity`
-  `created_at` fall back to the epoch default, and garbage
+  values are skipped like missing payloads, `created_at` values that are
+  not a number or a valid ISO 8601 string (including `NaN`/`Infinity`,
+  bools, and garbage strings) fall back to the epoch default, and garbage
   `duration`/`time`/`time_ms` values fall through to the next timing source
 - Reconstructs the URL from scheme/TLS, host, and the request-line path (query
   string preserved without duplication); absolute-form request lines
-  (`GET http://host/x`) and CONNECT authority-form are used as-is
+  (`GET http://host/x`) are used as-is, and CONNECT authority-form takes its
+  `host:port` from the request line
+- `is_tls` string forms (`"false"`, `"0"`, …) coerce like booleans, not like
+  bare truthiness
 - Normalizes `Host` header ports and IPv6 hosts (no `:8080:8080` or
   unbracketed `::1` in URLs)
 - Parses `Cookie:` headers into `request.cookies` and `Set-Cookie:` headers into
@@ -125,8 +133,10 @@ disk.
   (`content.size` becomes the decompressed length and `content.compression`
   the bytes saved); unsupported codings (`br`, `zstd`) or bytes that fail to
   decode are kept untouched
-- Decompression is capped at 1 GiB of decoded output (zip-bomb guard) —
-  oversized decodes keep the wire bytes untouched instead of exhausting memory
+- Decompression is capped at 1 GiB per body and 2048 MiB (configurable via
+  `--max-decoded`) of cumulative decoded output per run (zip-bomb guards) —
+  decodes beyond either cap keep the wire bytes untouched instead of
+  exhausting memory; `content.compression` is only reported when positive
 - Populates `postData.params` for `application/x-www-form-urlencoded`
   request bodies (blank values kept); bodies carrying a `Content-Encoding`
   yield no params, since compressed wire bytes are not form data
