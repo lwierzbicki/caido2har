@@ -16,21 +16,21 @@ portable HAR anywhere Python runs.
 
 ## Install
 
-Requires Python 3.8+.
+Requires Python 3.11+.
 
-From a clone (no install):
-
-```bash
-pip install -r requirements.txt
-```
-
-Or as a package (puts a `caido2har` command on your PATH):
+As a package (puts a `caido2har` command on your PATH):
 
 ```bash
 pip install .
 ```
 
-Only dependency is `click`.
+For development (editable install with test/lint/type tooling):
+
+```bash
+pip install -e ".[dev]"   # or: make setup
+```
+
+Only runtime dependency is `click`.
 
 ## Usage
 
@@ -166,14 +166,27 @@ disk.
 
 ## Requirements
 
-Python 3.8+
+Python 3.11+
 
-- `click>=8.0`
+- `click>=8.1`
+
+## Development
+
+Source lives under `src/caido2har/` — `core.py` (pure conversion logic) and
+`cli.py` (the `click` entry point). Common tasks run through the `Makefile`:
+
+```bash
+make setup      # venv + editable install with dev extras
+make lint       # ruff check
+make typecheck  # mypy --strict
+make test       # pytest with coverage
+make build      # sdist + wheel
+```
 
 ## Tests
 
 ```bash
-python -m pytest tests/
+make test       # or: pytest
 ```
 
 ## Known Limitations

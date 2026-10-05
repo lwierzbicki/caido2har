@@ -1,22 +1,32 @@
-#!/usr/bin/env python3
-import json
-import re
-import sys
+"""Core logic for caido2har: parse Caido raw HTTP exports into HAR 1.2.
+
+No CLI argument parsing lives here — see cli.py. Diagnostic warnings are
+written to stderr via click.echo so the CLI (and its test runner) capture them.
+"""
+from __future__ import annotations
+
 import base64
 import binascii
+import json
 import math
 import os
+import re
 import zlib
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlsplit, parse_qsl
+from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 import click
 
-__version__ = "0.8"
+__version__ = "0.9"
+
+# A parsed header or cookie is a small name/value mapping (cookies also carry
+# bool/str attributes); HAR request/response/entry structures are nested JSON.
+Header = dict[str, Any]
 
 
-def _to_iso_datetime(value):
+def _to_iso_datetime(value: Any) -> str:
     """Coerce Caido's created_at into an ISO 8601 string for HAR.
 
     Caido exports timestamps as epoch milliseconds (int); numeric
@@ -36,7 +46,7 @@ def _to_iso_datetime(value):
     if isinstance(value, (int, float)):
         try:
             seconds = value / 1000 if value > 1e12 else value
-            dt = datetime.fromtimestamp(seconds, tz=timezone.utc)
+            dt = datetime.fromtimestamp(seconds, tz=UTC)
         except (ValueError, OSError, OverflowError):
             # out-of-range years, NaN, infinities, or platform overflows
             return "1970-01-01T00:00:00Z"
@@ -68,13 +78,13 @@ def decode_caido_raw(raw: str) -> bytes:
     try:
         data = base64.b64decode(compact, validate=True)
     except (binascii.Error, ValueError) as e:
-        raise ValueError(f"Failed to base64-decode raw data: {e}")
+        raise ValueError(f"Failed to base64-decode raw data: {e}") from e
     if not data.strip():
         raise ValueError("Decoded raw data is empty")
     return data
 
 
-def _split_head_body(data: bytes):
+def _split_head_body(data: bytes) -> tuple[bytes, bytes, int]:
     """Split raw HTTP bytes into (header_section_bytes, body_bytes, sep_len).
 
     The first boundary wins regardless of separator form, so a body that
@@ -100,10 +110,10 @@ def _first_line(header_section: bytes) -> str:
     return header_section.split(sep, 1)[0].decode("utf-8", errors="replace").strip()
 
 
-def _parse_header_lines(header_section: bytes) -> list:
+def _parse_header_lines(header_section: bytes) -> list[Header]:
     """Return list of {name, value} dicts from the header section (skips the first line)."""
     sep = b"\r\n" if b"\r\n" in header_section else b"\n"
-    headers = []
+    headers: list[Header] = []
     for line in header_section.split(sep)[1:]:
         line_str = line.decode("utf-8", errors="replace")
         if line_str[:1] in (" ", "\t") and headers:
@@ -117,17 +127,17 @@ def _parse_header_lines(header_section: bytes) -> list:
     return headers
 
 
-def _get_header(headers: list, name: str) -> str:
+def _get_header(headers: list[Header], name: str) -> str:
     """First value of a header by case-insensitive name, '' when absent."""
     lname = name.lower()
     return next((h["value"] for h in headers if h["name"].lower() == lname), "")
 
 
-def _get_mime_type(headers: list) -> str:
+def _get_mime_type(headers: list[Header]) -> str:
     return _get_header(headers, "content-type").split(";")[0].strip()
 
 
-def _parse_request_cookies(headers: list) -> list:
+def _parse_request_cookies(headers: list[Header]) -> list[Header]:
     cookies = []
     for h in headers:
         if h["name"].lower() != "cookie":
@@ -142,7 +152,7 @@ def _parse_request_cookies(headers: list) -> list:
     return cookies
 
 
-def _parse_response_cookies(headers: list) -> list:
+def _parse_response_cookies(headers: list[Header]) -> list[Header]:
     cookies = []
     for h in headers:
         if h["name"].lower() != "set-cookie":
@@ -172,7 +182,7 @@ def _parse_response_cookies(headers: list) -> list:
     return cookies
 
 
-def _split_authority(value):
+def _split_authority(value: Any) -> tuple[str, int | None]:
     """Split 'host[:port]' (bracketed-IPv6 aware) into (host, port or None).
 
     A present port is returned as int; absent or malformed ports yield
@@ -214,7 +224,7 @@ def _build_url(scheme: str, host: str, port: int, url_path: str) -> str:
 _CHUNK_SIZE_RE = re.compile(rb"([0-9a-fA-F]+)(;[^\r\n]*)?(?:\r\n|\n)")
 
 
-def _dechunk_body(body: bytes):
+def _dechunk_body(body: bytes) -> bytes | None:
     """Strictly decode chunked transfer framing (RFC 7230 §4.1),
     accepting CRLF or LF terminators — matching the tool's leniency
     for LF-only messages elsewhere.
@@ -249,7 +259,7 @@ def _dechunk_body(body: bytes):
             return None
 
 
-def _maybe_dechunk(body_bytes: bytes, headers: list) -> bytes:
+def _maybe_dechunk(body_bytes: bytes, headers: list[Header]) -> bytes:
     """De-chunk the body when Transfer-Encoding says chunked AND the bytes
     actually carry valid chunked framing (stays untouched otherwise)."""
     if "chunked" in _get_header(headers, "transfer-encoding").lower():
@@ -276,12 +286,12 @@ class _DecodeBudget:
     conversion. Bodies that would exceed the remaining budget keep their
     wire bytes — the same conservative fallback as the per-body cap."""
 
-    def __init__(self, limit):
+    def __init__(self, limit: int) -> None:
         self.limit = limit
         self.used = 0
         self.denied = 0
 
-    def spend(self, amount):
+    def spend(self, amount: int) -> bool:
         if amount > self.limit - self.used:
             self.denied += 1
             return False
@@ -341,7 +351,9 @@ def _inflate(data: bytes) -> bytes:
         return _bounded_zlib_decompress(data, -15)
 
 
-def _maybe_decompress(body_bytes: bytes, headers: list, decode_budget=None):
+def _maybe_decompress(
+    body_bytes: bytes, headers: list[Header], decode_budget: _DecodeBudget | None = None
+) -> tuple[bytes, bool]:
     """Decode Content-Encoding when every coding is one we support.
 
     Returns (decoded_bytes, applied). applied is True only when the
@@ -374,7 +386,14 @@ def _maybe_decompress(body_bytes: bytes, headers: list, decode_budget=None):
     return out, True
 
 
-def parse_raw_request(raw, host, is_tls, port, path, decode_budget=None):
+def parse_raw_request(
+    raw: str,
+    host: Any,
+    is_tls: bool,
+    port: Any,
+    path: Any,
+    decode_budget: _DecodeBudget | None = None,
+) -> dict[str, Any]:
     data = decode_caido_raw(raw)
     head_bytes, body_bytes, sep_len = _split_head_body(data)
 
@@ -431,7 +450,7 @@ def parse_raw_request(raw, host, is_tls, port, path, decode_budget=None):
     mime_type = _get_mime_type(headers)
     cookies = _parse_request_cookies(headers)
 
-    req = {
+    req: dict[str, Any] = {
         "method": method,
         "url": url,
         "httpVersion": http_version,
@@ -465,7 +484,7 @@ def parse_raw_request(raw, host, is_tls, port, path, decode_budget=None):
     return req
 
 
-def parse_raw_response(raw, decode_budget=None):
+def parse_raw_response(raw: str, decode_budget: _DecodeBudget | None = None) -> dict[str, Any]:
     data = decode_caido_raw(raw)
     head_bytes, body_bytes, sep_len = _split_head_body(data)
 
@@ -486,7 +505,7 @@ def parse_raw_response(raw, decode_budget=None):
     body_bytes = _maybe_dechunk(body_bytes, headers)
     body_size = len(body_bytes)  # entity size as received (post transfer-decode)
 
-    content = {
+    content: dict[str, Any] = {
         "size": body_size,
         "mimeType": mime_type,
         "text": "",
@@ -520,7 +539,7 @@ def parse_raw_response(raw, decode_budget=None):
     }
 
 
-def get_entry_id(item, idx):
+def get_entry_id(item: dict[str, Any], idx: int) -> str:
     return (
         item.get("id")
         or item.get("uuid")
@@ -530,7 +549,7 @@ def get_entry_id(item, idx):
     )
 
 
-def _coerce_duration_ms(value):
+def _coerce_duration_ms(value: Any) -> float:
     """Best-effort coercion of a duration field to non-negative milliseconds.
 
     Accepts ints, floats, and numeric strings. Returns 0 for missing
@@ -553,7 +572,7 @@ def _coerce_duration_ms(value):
     return ms
 
 
-def _unwrap_export(data):
+def _unwrap_export(data: Any) -> Any:
     """Peel common container shapes (raw GraphQL responses etc.) down to
     the entry list: {"data": {"requests": {"nodes": [...]}}} -> [...]."""
     for _ in range(4):
@@ -580,7 +599,9 @@ def _same_source_and_output(input_path: Path, output_path: Path) -> bool:
         return False
 
 
-def caido_to_har(input_path: Path, output_path: Path, max_decoded_mb=None):
+def caido_to_har(
+    input_path: Path, output_path: Path, max_decoded_mb: int | None = None
+) -> dict[str, int]:
     if max_decoded_mb is None:
         max_decoded_mb = _DEFAULT_MAX_DECODED_MB
     if _same_source_and_output(input_path, output_path):
@@ -644,7 +665,7 @@ def caido_to_har(input_path: Path, output_path: Path, max_decoded_mb=None):
 
         # Caido may expose response duration under various field names;
         # garbage values are skipped, not trusted
-        duration_ms = 0
+        duration_ms: float = 0
         for field in ("duration", "time", "time_ms"):
             duration_ms = _coerce_duration_ms(resp.get(field))
             if duration_ms:
@@ -755,60 +776,3 @@ def caido_to_har(input_path: Path, output_path: Path, max_decoded_mb=None):
         "skipped_missing": skipped_missing,
         "skipped_error": skipped_error,
     }
-
-
-@click.command()
-@click.version_option(version=__version__)
-@click.option(
-    "-i",
-    "--input",
-    "input_path",
-    type=click.Path(exists=True, dir_okay=False, readable=True, path_type=Path),
-    required=True,
-    help="Path to Caido JSON export (input).",
-)
-@click.option(
-    "-o",
-    "--output",
-    "output_path",
-    type=click.Path(dir_okay=False, path_type=Path),
-    required=True,
-    help="Path to HAR file to write (output).",
-)
-@click.option(
-    "--strict",
-    "strict",
-    is_flag=True,
-    help="Exit with code 3 if any entries were skipped.",
-)
-@click.option(
-    "--max-decoded",
-    "max_decoded_mb",
-    type=click.IntRange(min=0),
-    default=_DEFAULT_MAX_DECODED_MB,
-    help="Cap on cumulative decompressed bytes for the whole run (request "
-    "and response bodies), in MiB. Bodies beyond the cap keep their wire "
-    "bytes. 0 disables decompression.",
-)
-def cli(input_path: Path, output_path: Path, strict, max_decoded_mb):
-    """Convert Caido JSON export to HAR file."""
-    try:
-        summary = caido_to_har(input_path, output_path, max_decoded_mb)
-    except ValueError as e:
-        # input-validation failures surface as clean CLI errors (exit 1)
-        raise click.ClickException(str(e))
-    total_skipped = summary["skipped_missing"] + summary["skipped_error"]
-    if strict and total_skipped > 0:
-        # exit 3, distinct from click's own usage-error exit 2
-        sys.exit(3)
-    if summary["written"] == 0 and total_skipped > 0:
-        # a total conversion failure must not look like success in pipelines
-        click.echo(
-            "[ERROR] No entries could be converted; no HAR written "
-            "(see warnings above)"
-        )
-        sys.exit(1)
-
-
-if __name__ == "__main__":
-    cli()
