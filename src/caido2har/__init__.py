@@ -1,4 +1,5 @@
 """caido2har — convert a Caido proxy JSON export into a HAR 1.2 file."""
+
 from __future__ import annotations
 
 from .cli import cli

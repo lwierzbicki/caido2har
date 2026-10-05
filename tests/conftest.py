@@ -1,4 +1,5 @@
 """Shared pytest configuration. Tests are offline — no live network I/O."""
+
 from __future__ import annotations
 
 from pathlib import Path

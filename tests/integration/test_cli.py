@@ -1,4 +1,5 @@
 """Integration tests: exercise the caido2har CLI end to end via CliRunner."""
+
 from __future__ import annotations
 
 import base64
@@ -36,7 +37,6 @@ RESP_BYTES = (
 )
 
 
-
 class TestCli:
     def test_version_flag(self):
         result = CliRunner().invoke(cli, ["--version"])
@@ -72,9 +72,7 @@ class TestCli:
 
     def test_default_exit_zero_when_skipped(self, tmp_path):
         inp = self._write_input(tmp_path, self._entries_with_one_bad())
-        result = CliRunner().invoke(
-            cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")]
-        )
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")])
         assert result.exit_code == 0
         assert "Skipped 1" in result.output
 
@@ -89,9 +87,7 @@ class TestCli:
     def test_non_array_input_clean_cli_error(self, tmp_path):
         inp = tmp_path / "in.json"
         inp.write_text('{"foo": "bar"}')
-        result = CliRunner().invoke(
-            cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")]
-        )
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")])
         assert result.exit_code == 1
         assert "Error" in result.output
         assert "not a Caido export" in result.output
@@ -99,9 +95,7 @@ class TestCli:
     def test_invalid_json_input_clean_cli_error(self, tmp_path):
         inp = tmp_path / "in.json"
         inp.write_text("not json")
-        result = CliRunner().invoke(
-            cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")]
-        )
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")])
         assert result.exit_code == 1
         assert "not valid JSON" in result.output
 
@@ -112,9 +106,7 @@ class TestCli:
     # A run that converted nothing is a failure, not a silent success
     def test_all_entries_skipped_exits_nonzero(self, tmp_path):
         inp = self._write_input(tmp_path, self._all_bad_entries())
-        result = CliRunner().invoke(
-            cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")]
-        )
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")])
         assert result.exit_code == 1
         assert "No entries" in result.output
 
@@ -136,9 +128,7 @@ class TestCli:
     def test_empty_export_exits_zero(self, tmp_path):
         # an empty array is a valid (empty) export, not an error
         inp = self._write_input(tmp_path, [])
-        result = CliRunner().invoke(
-            cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")]
-        )
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")])
         assert result.exit_code == 0
         assert "Wrote 0 entries" in result.output
 
@@ -175,9 +165,7 @@ class TestCli:
     def test_max_decoded_zero_keeps_compressed_wire_bytes(self, tmp_path):
         gz = gzip.compress(b"hello compressed world")
         e = self._entries_with_one_bad()[0]
-        e["response"]["raw"] = b64(
-            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n" + gz
-        )
+        e["response"]["raw"] = b64(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n" + gz)
         inp = self._write_input(tmp_path, [e])
         result = CliRunner().invoke(
             cli,
@@ -189,3 +177,39 @@ class TestCli:
         assert c["encoding"] == "base64"
         assert base64.b64decode(c["text"]) == gz
         assert "compression" not in c
+
+    def test_parse_error_warning_does_not_leak_request_line(self, tmp_path):
+        # A malformed request line (single token) carrying a query-string
+        # secret. The skip warning must not echo it — AGENTS.md forbids
+        # logging captured traffic, and secrets live in query strings.
+        req = b"GET/callback?access_token=SUPERSECRET123\r\nHost: x.com\r\n\r\n"
+        resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        entry = {
+            "id": 1,
+            "host": "x.com",
+            "path": "/callback",
+            "port": 443,
+            "is_tls": True,
+            "created_at": 1,
+            "raw": b64(req),
+            "response": {"status_code": 200, "raw": b64(resp), "created_at": 2},
+        }
+        inp = self._write_input(tmp_path, [entry])
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")])
+        assert "Skipping entry 0" in result.stderr
+        assert "SUPERSECRET123" not in result.stderr
+        assert "access_token" not in result.stderr
+
+    def test_unwritable_output_reports_clean_error(self, tmp_path):
+        # Output parent is a regular file, so the atomic write raises an
+        # OSError (NotADirectoryError). The CLI must surface a clean error,
+        # not a raw traceback. Using a file (not chmod) keeps this
+        # deterministic regardless of the running uid.
+        inp = self._write_input(tmp_path, self._entries_with_one_bad()[:1])
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a directory")
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(blocker / "out.har")])
+        assert result.exit_code == 1
+        # clean exit via ClickException, not an uncaught OSError traceback
+        assert isinstance(result.exception, SystemExit)
+        assert "Failed to write output HAR" in result.stderr

@@ -19,9 +19,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install
         run: pip install -e ".[dev]"
+      - name: Format check
+        run: ruff format --check src/ tests/
       - name: Lint
         run: ruff check src/ tests/
       - name: Typecheck
-        run: mypy src/
+        run: mypy src/caido2har/
       - name: Test
         run: pytest tests/ -q

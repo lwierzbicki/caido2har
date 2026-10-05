@@ -3,9 +3,9 @@
 Convert a [Caido](https://caido.io/) proxy JSON export into a HAR (HTTP Archive
 1.2) file.
 
-Single file, one small dependency. Point it at a Caido export (base64-encoded
-raw HTTP traffic) and it produces a standard HAR that browser DevTools, Burp
-Suite, `jq`, and HAR-consuming tooling can read.
+One small dependency. Point it at a Caido export (base64-encoded raw HTTP
+traffic) and it produces a standard HAR that browser DevTools, Burp Suite,
+`jq`, and HAR-consuming tooling can read.
 
 ## Why
 
@@ -35,8 +35,6 @@ Only runtime dependency is `click`.
 ## Usage
 
 ```bash
-python caido2har.py -i export.json -o output.har
-# or, when installed:
 caido2har -i export.json -o output.har
 ```
 
@@ -137,6 +135,11 @@ disk.
   official exports
 - Binary response bodies that fail UTF-8 decoding are emitted base64-encoded
   with `content.encoding: "base64"` (per HAR 1.2) so bytes survive round-trips
+- Binary **request** bodies that fail UTF-8 decoding are likewise emitted
+  base64-encoded with `postData.encoding: "base64"` so bytes survive
+  round-trips. HAR 1.2 defines no `encoding` field for `postData`, so this
+  mirrors the response convention as a documented extension (readers that
+  ignore unknown fields see base64 text; byte-aware readers can decode it)
 - Chunked bodies (`Transfer-Encoding: chunked`) are de-chunked when the
   framing validates (CRLF or LF terminators)
 - Decompresses `gzip`/`x-gzip`/`deflate` bodies — responses **and**
@@ -193,9 +196,10 @@ make test       # or: pytest
 
 - The entire JSON export is loaded into memory — not suited to very large exports
 - No stdin/stdout support, filtering, or multi-file merge yet (see `TODO.md`)
-- Request bodies that use unsupported codings (`br`, `zstd`) or fail to
-  decode fall back to replacement characters — HAR 1.2 defines no
-  `encoding` field for `postData` (responses are handled via base64)
+- `postData.encoding: "base64"` on binary request bodies is a non-standard
+  extension (HAR 1.2 has no such field). Readers that ignore unknown fields
+  will treat the base64 text as the literal body; byte-aware readers can
+  decode it
 - Date-only and timezone-naive ISO `created_at` strings pass through
   verbatim (valid ISO 8601, but not full UTC datetimes)
 - De-chunking and content decoding are gated on the `Transfer-Encoding` /

@@ -1,4 +1,5 @@
 """Unit tests for caido2har parsing and conversion logic (core)."""
+
 from __future__ import annotations
 
 import base64
@@ -61,6 +62,7 @@ POST_REQ_BYTES = (
 # decode_caido_raw
 # ---------------------------------------------------------------------------
 
+
 class TestDecodeCaidoRaw:
     def test_returns_bytes(self):
         result = decode_caido_raw(b64(b"GET / HTTP/1.1\r\nHost: x.com\r\n\r\n"))
@@ -80,7 +82,7 @@ class TestDecodeCaidoRaw:
 
     def test_whitespace_in_export_stripped(self):
         raw = b64(b"GET / HTTP/1.1\r\nHost: x.com\r\n\r\n")
-        spaced = " ".join(raw[i:i + 4] for i in range(0, len(raw), 4))
+        spaced = " ".join(raw[i : i + 4] for i in range(0, len(raw), 4))
         assert decode_caido_raw(spaced) == b"GET / HTTP/1.1\r\nHost: x.com\r\n\r\n"
 
     def test_corrupted_char_rejected_not_silently_decoded(self):
@@ -92,6 +94,7 @@ class TestDecodeCaidoRaw:
 # ---------------------------------------------------------------------------
 # parse_raw_request
 # ---------------------------------------------------------------------------
+
 
 class TestParseRawRequest:
     # URL construction — port/TLS combinations
@@ -191,6 +194,30 @@ class TestParseRawRequest:
         req = parse_raw_request(b64(raw), "x.com", True, 443, "/api/login")
         assert req["postData"]["params"] == []
         assert req["bodySize"] == len(blob)
+
+    # Binary request bodies are base64-encoded so bytes survive a round-trip
+    # (mirrors the response side). HAR 1.2 has no postData.encoding, so this
+    # is a documented extension.
+    def test_binary_request_body_base64_encoded(self):
+        body = b"\xff\xfe\x00\x01BIN\x80"
+        raw = (
+            b"POST /upload HTTP/1.1\r\nHost: x.com\r\n"
+            b"Content-Type: application/octet-stream\r\n"
+            b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+        )
+        req = parse_raw_request(b64(raw), "x.com", True, 443, "/upload")
+        pd = req["postData"]
+        assert pd["encoding"] == "base64"
+        assert base64.b64decode(pd["text"]) == body
+        assert pd["params"] == []
+        # bodySize stays the wire length, not the base64 length
+        assert req["bodySize"] == len(body)
+
+    def test_text_request_body_has_no_encoding_field(self):
+        raw = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\n\r\nplain text"
+        req = parse_raw_request(b64(raw), "x", True, 443, "/")
+        assert req["postData"]["text"] == "plain text"
+        assert "encoding" not in req["postData"]
 
     # Compressed request bodies decode like responses: params come from
     # the decoded form data, bodySize stays the wire size
@@ -351,6 +378,7 @@ class TestParseRawRequest:
 # parse_raw_response
 # ---------------------------------------------------------------------------
 
+
 class TestParseRawResponse:
     def test_status_and_text(self):
         resp = parse_raw_response(b64(RESP_BYTES))
@@ -470,13 +498,16 @@ class TestParseRawResponse:
 # Response Content-Encoding — gzip / deflate decompression
 # ---------------------------------------------------------------------------
 
+
 class TestResponseDecompression:
     def _resp(self, content_encoding: bytes, body: bytes, headers_extra: bytes = b""):
         raw = (
             b"HTTP/1.1 200 OK\r\n"
             b"Content-Type: text/plain\r\n"
             + headers_extra
-            + b"Content-Encoding: " + content_encoding + b"\r\n\r\n"
+            + b"Content-Encoding: "
+            + content_encoding
+            + b"\r\n\r\n"
             + body
         )
         return parse_raw_response(b64(raw))
@@ -504,13 +535,12 @@ class TestResponseDecompression:
         gz = gzip.compress(body)
         chunked = b""
         for i in range(0, len(gz), 7):
-            piece = gz[i:i + 7]
+            piece = gz[i : i + 7]
             chunked += f"{len(piece):x}\r\n".encode() + piece + b"\r\n"
         chunked += b"0\r\n\r\n"
         raw = (
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
-            b"Transfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n"
-            + chunked
+            b"Transfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n" + chunked
         )
         resp = parse_raw_response(b64(raw))
         assert resp["content"]["text"] == body.decode("utf-8")
@@ -643,6 +673,7 @@ class TestResponseDecompression:
 # headersSize — computed from raw message bytes (head section + boundary)
 # ---------------------------------------------------------------------------
 
+
 class TestHeadersSize:
     def test_request_headers_size(self):
         # head section (request line + headers, no trailing CRLF) + CRLFCRLF
@@ -670,6 +701,7 @@ class TestHeadersSize:
 # ---------------------------------------------------------------------------
 # caido_to_har (integration)
 # ---------------------------------------------------------------------------
+
 
 class TestCaidoToHar:
     def _entry(self, **overrides):
@@ -1002,8 +1034,27 @@ class TestCaidoToHar:
 # ---------------------------------------------------------------------------
 
 REQUIRED_ENTRY_KEYS = {"startedDateTime", "time", "request", "response", "cache", "timings"}
-REQUIRED_REQUEST_KEYS = {"method", "url", "httpVersion", "cookies", "headers", "queryString", "headersSize", "bodySize"}
-REQUIRED_RESPONSE_KEYS = {"status", "statusText", "httpVersion", "cookies", "headers", "content", "redirectURL", "headersSize", "bodySize"}
+REQUIRED_REQUEST_KEYS = {
+    "method",
+    "url",
+    "httpVersion",
+    "cookies",
+    "headers",
+    "queryString",
+    "headersSize",
+    "bodySize",
+}
+REQUIRED_RESPONSE_KEYS = {
+    "status",
+    "statusText",
+    "httpVersion",
+    "cookies",
+    "headers",
+    "content",
+    "redirectURL",
+    "headersSize",
+    "bodySize",
+}
 
 
 class TestOfficialCaidoExport:
@@ -1057,10 +1108,14 @@ class TestOfficialCaidoExport:
 
     def test_header_parsing_from_real_raw(self, tmp_path):
         har = self._convert(tmp_path)
-        req_headers = {h["name"].lower(): h["value"] for h in har["log"]["entries"][0]["request"]["headers"]}
+        req_headers = {
+            h["name"].lower(): h["value"] for h in har["log"]["entries"][0]["request"]["headers"]
+        }
         assert req_headers["host"] == "www.example.com"
         assert "user-agent" in req_headers
-        resp_headers = {h["name"].lower(): h["value"] for h in har["log"]["entries"][0]["response"]["headers"]}
+        resp_headers = {
+            h["name"].lower(): h["value"] for h in har["log"]["entries"][0]["response"]["headers"]
+        }
         assert resp_headers["content-type"] == "text/html"
         assert har["log"]["entries"][0]["response"]["content"]["mimeType"] == "text/html"
 
@@ -1068,6 +1123,7 @@ class TestOfficialCaidoExport:
 # ---------------------------------------------------------------------------
 # _split_head_body — first boundary wins regardless of separator form
 # ---------------------------------------------------------------------------
+
 
 class TestSplitHeadBody:
     def test_lf_headers_crlf_in_body_first_boundary_wins(self):
@@ -1095,6 +1151,7 @@ class TestSplitHeadBody:
 # ---------------------------------------------------------------------------
 # Input robustness — wrapped roots, malformed input, non-object entries
 # ---------------------------------------------------------------------------
+
 
 class TestInputRobustness:
     def _entry(self):
@@ -1145,3 +1202,24 @@ class TestInputRobustness:
 # ---------------------------------------------------------------------------
 # CLI — exit codes (--strict) and clean error surface
 # ---------------------------------------------------------------------------
+
+
+def test_max_decoded_zero_skips_decompression_work(monkeypatch):
+    # --max-decoded 0 (budget limit 0) must not inflate at all. Without the
+    # short-circuit the loop would still decompress up to the 1 GiB per-body
+    # cap before discarding the result, defeating the "0 disables" contract.
+    import caido2har.core as core
+
+    def _must_not_run(*_args, **_kwargs):
+        raise AssertionError("decompression ran despite an exhausted budget")
+
+    monkeypatch.setattr("caido2har.core._bounded_gzip_decompress", _must_not_run)
+    monkeypatch.setattr("caido2har.core._inflate", _must_not_run)
+
+    body = gzip.compress(b"A" * 1000)
+    headers = [{"name": "Content-Encoding", "value": "gzip"}]
+    budget = core._DecodeBudget(0)
+    out, applied = core._maybe_decompress(body, headers, budget)
+    assert out == body
+    assert applied is False
+    assert budget.denied == 1

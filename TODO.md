@@ -167,8 +167,9 @@ covered by new tests):
   everything else falls back to the `Host` header.
 - **UTF-8 BOM input** failed JSON parsing; the input is now read as
   `utf-8-sig` and a BOM is transparently accepted.
-- **Packaging/hygiene:** Python 3.14 classifier added, GitHub Actions CI
-  workflow running the test suite across Python versions added, the core
+- **Packaging/hygiene:** Python version classifiers (3.11–3.13) added,
+  GitHub Actions CI workflow running the test suite across Python versions
+  added, the core
   `caido_to_har()` now raises `ValueError` instead of `click.ClickException`
   (the CLI wraps them — the conversion core is no longer coupled to the
   CLI framework).

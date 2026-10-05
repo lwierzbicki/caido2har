@@ -3,6 +3,7 @@
 No CLI argument parsing lives here — see cli.py. Diagnostic warnings are
 written to stderr via click.echo so the CLI (and its test runner) capture them.
 """
+
 from __future__ import annotations
 
 import base64
@@ -19,7 +20,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import click
 
-__version__ = "0.9"
+__version__ = "0.10"
 
 # A parsed header or cookie is a small name/value mapping (cookies also carry
 # bool/str attributes); HAR request/response/entry structures are nested JSON.
@@ -102,7 +103,7 @@ def _split_head_body(data: bytes) -> tuple[bytes, bytes, int]:
     if not boundaries:
         return data, b"", 0
     idx, size = min(boundaries)
-    return data[:idx], data[idx + size:], size
+    return data[:idx], data[idx + size :], size
 
 
 def _first_line(header_section: bytes) -> str:
@@ -193,7 +194,7 @@ def _split_authority(value: Any) -> tuple[str, int | None]:
         end = v.find("]")
         if end == -1:
             return v, None
-        host, rest = v[1:end], v[end + 1:]
+        host, rest = v[1:end], v[end + 1 :]
         if rest.startswith(":") and rest[1:].isdigit():
             return host, int(rest[1:])
         return host, None
@@ -239,22 +240,20 @@ def _dechunk_body(body: bytes) -> bytes | None:
         if not m:
             return None
         size = int(m.group(1), 16)
-        rest = rest[m.end():]
+        rest = rest[m.end() :]
         if size == 0:
             # final terminator, optional trailer section, or (lenient) nothing left
-            if rest in (b"", b"\r\n", b"\n") or rest.endswith(
-                (b"\r\n\r\n", b"\n\n")
-            ):
+            if rest in (b"", b"\r\n", b"\n") or rest.endswith((b"\r\n\r\n", b"\n\n")):
                 return bytes(out)
             return None
         if len(rest) < size + 1:
             return None
-        if rest[size:size + 2] == b"\r\n":
+        if rest[size : size + 2] == b"\r\n":
             out += rest[:size]
-            rest = rest[size + 2:]
-        elif rest[size:size + 1] == b"\n":
+            rest = rest[size + 2 :]
+        elif rest[size : size + 1] == b"\n":
             out += rest[:size]
-            rest = rest[size + 1:]
+            rest = rest[size + 1 :]
         else:
             return None
 
@@ -290,6 +289,9 @@ class _DecodeBudget:
         self.limit = limit
         self.used = 0
         self.denied = 0
+
+    def remaining(self) -> int:
+        return self.limit - self.used
 
     def spend(self, amount: int) -> bool:
         if amount > self.limit - self.used:
@@ -371,14 +373,16 @@ def _maybe_decompress(
     codings = [c.strip() for c in header_val.split(",") if c.strip()]
     if not codings or not all(c in _SUPPORTED_CODINGS for c in codings):
         return body_bytes, False
+    if decode_budget is not None and decode_budget.remaining() <= 0:
+        # Budget already exhausted (or --max-decoded 0): skip the work
+        # entirely instead of inflating up to the per-body cap only to
+        # discard it. Keeps the wire bytes and counts as a denied body.
+        decode_budget.denied += 1
+        return body_bytes, False
     out = body_bytes
     try:
         for coding in codings:
-            out = (
-                _bounded_gzip_decompress(out)
-                if coding in ("gzip", "x-gzip")
-                else _inflate(out)
-            )
+            out = _bounded_gzip_decompress(out) if coding in ("gzip", "x-gzip") else _inflate(out)
     except (zlib.error, OSError, EOFError, ValueError):
         return body_bytes, False
     if decode_budget is not None and not decode_budget.spend(len(out)):
@@ -400,7 +404,9 @@ def parse_raw_request(
     fl = _first_line(head_bytes)
     parts = fl.split()
     if len(parts) < 2:
-        raise ValueError(f"Unexpected request line format: {fl!r}")
+        # Do not echo the request line: it routinely carries secrets in the
+        # query string (tokens, session ids). This message reaches stderr.
+        raise ValueError("Unexpected request line format (expected method and target)")
 
     method = parts[0]
     _path = parts[1]  # includes query string as sent
@@ -442,11 +448,9 @@ def parse_raw_request(
     decoded_body, body_decoded = _maybe_decompress(body_bytes, headers, decode_budget)
 
     query = [
-        {"name": k, "value": v}
-        for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True)
+        {"name": k, "value": v} for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True)
     ]
     body_size = len(body_bytes)
-    body_text = decoded_body.decode("utf-8", errors="replace") if decoded_body else ""
     mime_type = _get_mime_type(headers)
     cookies = _parse_request_cookies(headers)
 
@@ -462,24 +466,31 @@ def parse_raw_request(
     }
 
     if body_bytes:
-        req["postData"] = {
-            "mimeType": mime_type,
-            "text": body_text,
-            "params": [],
-        }
-        # Params are parsed only when the bytes are real form data: no
-        # Content-Encoding, an explicit identity coding, or a compressed
-        # body that actually decoded above. Unsupported codings (br,
-        # zstd) or failed decodes leave the wire bytes, which are not
-        # form data.
-        body_encoding = _get_header(headers, "content-encoding").strip().lower()
-        if "application/x-www-form-urlencoded" in mime_type and (
-            body_decoded or body_encoding in ("", "identity")
-        ):
-            req["postData"]["params"] = [
-                {"name": k, "value": v}
-                for k, v in parse_qsl(body_text, keep_blank_values=True)
-            ]
+        post_data: dict[str, Any] = {"mimeType": mime_type, "params": []}
+        try:
+            body_text = decoded_body.decode("utf-8")
+        except UnicodeDecodeError:
+            # Binary request body: base64-encode so the bytes survive a
+            # round-trip (mirrors the response side). HAR 1.2 defines no
+            # postData.encoding field, so "base64" here is a documented
+            # extension — see README. No params: binary is not form data.
+            post_data["text"] = base64.b64encode(decoded_body).decode("ascii")
+            post_data["encoding"] = "base64"
+        else:
+            post_data["text"] = body_text
+            # Params are parsed only when the bytes are real form data: no
+            # Content-Encoding, an explicit identity coding, or a compressed
+            # body that actually decoded above. Unsupported codings (br,
+            # zstd) or failed decodes leave the wire bytes, which are not
+            # form data.
+            body_encoding = _get_header(headers, "content-encoding").strip().lower()
+            if "application/x-www-form-urlencoded" in mime_type and (
+                body_decoded or body_encoding in ("", "identity")
+            ):
+                post_data["params"] = [
+                    {"name": k, "value": v} for k, v in parse_qsl(body_text, keep_blank_values=True)
+                ]
+        req["postData"] = post_data
 
     return req
 
@@ -491,7 +502,8 @@ def parse_raw_response(raw: str, decode_budget: _DecodeBudget | None = None) -> 
     fl = _first_line(head_bytes)
     parts = fl.split(" ", 2)
     if len(parts) < 2:
-        raise ValueError(f"Unexpected status line format: {fl!r}")
+        # Do not echo the raw status line (server-controlled reason phrase).
+        raise ValueError("Unexpected status line format (expected version and status code)")
 
     http_version = parts[0]
     status = int(parts[1])
@@ -696,14 +708,11 @@ def caido_to_har(
             har_req = parse_raw_request(raw_req, host, is_tls, port, path, decode_budget)
             har_resp = parse_raw_response(raw_resp, decode_budget)
         except Exception as e:
-            try:
-                raw_bytes = decode_caido_raw(raw_req)
-                first_line = raw_bytes.split(b"\n", 1)[0].decode("utf-8", errors="replace")[:120]
-            except Exception:
-                first_line = "<unavailable>"
+            # Never echo the raw request/response line here: it can carry
+            # secrets (query-string tokens, session ids). idx + id locate the
+            # offending entry without logging captured traffic.
             click.echo(
-                f"[WARN] Skipping entry {idx} (id={entry_id}): {e} "
-                f"| first request line: {first_line!r}",
+                f"[WARN] Skipping entry {idx} (id={entry_id}): {e}",
                 err=True,
             )
             skipped_error += 1
@@ -711,14 +720,16 @@ def caido_to_har(
 
         timings = {"send": 0, "wait": duration_ms, "receive": 0}
 
-        entries.append({
-            "startedDateTime": started or "1970-01-01T00:00:00Z",
-            "time": sum(timings.values()),
-            "request": har_req,
-            "response": har_resp,
-            "cache": {},
-            "timings": timings,
-        })
+        entries.append(
+            {
+                "startedDateTime": started or "1970-01-01T00:00:00Z",
+                "time": sum(timings.values()),
+                "request": har_req,
+                "response": har_resp,
+                "cache": {},
+                "timings": timings,
+            }
+        )
 
     if decode_budget.denied:
         click.echo(
