@@ -759,7 +759,13 @@ class TestCaidoToHar:
         out = tmp_path / "out.har"
         inp.write_text(json.dumps([self._entry(raw="")]))
         summary = caido_to_har(inp, out)
-        assert summary == {"written": 0, "skipped_missing": 1, "skipped_error": 0}
+        assert summary == {
+            "written": 0,
+            "skipped_missing": 1,
+            "skipped_error": 0,
+            "unanswered": 0,
+            "filtered": 0,
+        }
         # nothing converted -> nothing written (no empty HAR on disk)
         assert not out.exists()
         assert "WARN" in capsys.readouterr().err

@@ -19,6 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Internet :: WWW/HTTP",
     "Topic :: Security",
 ]
@@ -45,7 +46,7 @@ where = ["src"]
 
 [tool.setuptools.dynamic]
 # Points at the literal in core.py so setuptools reads it statically (AST) at
-# build time without importing the package (which would require click).
+# build time without importing the package (whose __init__ imports click).
 version = { attr = "caido2har.core.__version__" }
 
 [tool.pytest.ini_options]

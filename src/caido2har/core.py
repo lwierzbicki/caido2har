@@ -1,7 +1,8 @@
 """Core logic for caido2har: parse Caido raw HTTP exports into HAR 1.2.
 
-No CLI argument parsing lives here — see cli.py. Diagnostic warnings are
-written to stderr via click.echo so the CLI (and its test runner) capture them.
+No CLI argument parsing lives here — see cli.py. This module is stdlib-only:
+diagnostic warnings go to stderr and the run summary to stdout (or to stderr
+when the HAR itself is written to stdout).
 """
 
 from __future__ import annotations
@@ -12,15 +13,18 @@ import json
 import math
 import os
 import re
+import sys
+import tempfile
 import zlib
+from collections.abc import Sequence
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-import click
-
-__version__ = "0.10"
+__version__ = "0.11"
 
 # A parsed header or cookie is a small name/value mapping (cookies also carry
 # bool/str attributes); HAR request/response/entry structures are nested JSON.
@@ -57,7 +61,11 @@ def _to_iso_datetime(value: Any) -> str:
         # epoch seconds/milliseconds serialized as a string: coerce
         # instead of silently losing the timestamp
         if re.fullmatch(r"\d{10,}", text):
-            return _to_iso_datetime(int(text))
+            try:
+                return _to_iso_datetime(int(text))
+            except ValueError:
+                # beyond Python's int-string conversion limit (4300 digits)
+                return "1970-01-01T00:00:00Z"
         # Python <3.11 cannot parse the "Z" suffix, so probe with the
         # equivalent numeric offset.
         probe = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
@@ -106,9 +114,31 @@ def _split_head_body(data: bytes) -> tuple[bytes, bytes, int]:
     return data[:idx], data[idx + size :], size
 
 
-def _first_line(header_section: bytes) -> str:
+def _decode_header_bytes(raw: bytes) -> str:
+    """Decode header-section bytes without losing information.
+
+    UTF-8 when the bytes are valid UTF-8; otherwise Latin-1 (the historical
+    HTTP header charset), which maps every byte to one code point and is
+    therefore reversible — unlike U+FFFD replacement.
+    """
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
+def _decode_request_target(raw: bytes) -> str:
+    """Request target as URL text. Valid UTF-8 passes through; otherwise the
+    non-ASCII bytes are percent-encoded so the exact bytes stay recoverable."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "".join(chr(b) if b < 0x80 else f"%{b:02X}" for b in raw)
+
+
+def _first_line(header_section: bytes) -> bytes:
     sep = b"\r\n" if b"\r\n" in header_section else b"\n"
-    return header_section.split(sep, 1)[0].decode("utf-8", errors="replace").strip()
+    return header_section.split(sep, 1)[0].strip()
 
 
 def _parse_header_lines(header_section: bytes) -> list[Header]:
@@ -116,7 +146,7 @@ def _parse_header_lines(header_section: bytes) -> list[Header]:
     sep = b"\r\n" if b"\r\n" in header_section else b"\n"
     headers: list[Header] = []
     for line in header_section.split(sep)[1:]:
-        line_str = line.decode("utf-8", errors="replace")
+        line_str = _decode_header_bytes(line)
         if line_str[:1] in (" ", "\t") and headers:
             # obs-fold continuation (RFC 7230 §3.2.4): join to previous value
             headers[-1]["value"] = (headers[-1]["value"] + " " + line_str.strip()).strip()
@@ -153,6 +183,18 @@ def _parse_request_cookies(headers: list[Header]) -> list[Header]:
     return cookies
 
 
+def _cookie_expires_iso(value: str) -> str | None:
+    """Set-Cookie Expires date -> ISO 8601 (HAR 1.2 requires it), or None
+    when the date does not parse."""
+    try:
+        dt = parsedate_to_datetime(value.strip().replace("-", " "))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
 def _parse_response_cookies(headers: list[Header]) -> list[Header]:
     cookies = []
     for h in headers:
@@ -177,7 +219,13 @@ def _parse_response_cookies(headers: list[Header]) -> list[Header]:
             elif lower.startswith("domain="):
                 cookie["domain"] = attr[7:]
             elif lower.startswith("expires="):
-                cookie["expires"] = attr[8:]
+                # HAR wants ISO 8601; an unparseable date is dropped rather
+                # than emitted in a format validators reject
+                expires = _cookie_expires_iso(attr[8:])
+                if expires is not None:
+                    cookie["expires"] = expires
+            elif lower.startswith("samesite="):
+                cookie["sameSite"] = attr[9:]
         if "name" in cookie:
             cookies.append(cookie)
     return cookies
@@ -234,26 +282,31 @@ def _dechunk_body(body: bytes) -> bytes | None:
     framing — the caller then keeps the body untouched.
     """
     out = bytearray()
-    rest = body
+    # Walk the body by offset: re-slicing the remainder per chunk is
+    # quadratic and stalls on large bodies sent in small chunks.
+    pos = 0
+    total = len(body)
     while True:
-        m = _CHUNK_SIZE_RE.match(rest)
+        m = _CHUNK_SIZE_RE.match(body, pos)
         if not m:
             return None
         size = int(m.group(1), 16)
-        rest = rest[m.end() :]
+        pos = m.end()
         if size == 0:
             # final terminator, optional trailer section, or (lenient) nothing left
+            rest = body[pos:]
             if rest in (b"", b"\r\n", b"\n") or rest.endswith((b"\r\n\r\n", b"\n\n")):
                 return bytes(out)
             return None
-        if len(rest) < size + 1:
+        end = pos + size
+        if total < end + 1:
             return None
-        if rest[size : size + 2] == b"\r\n":
-            out += rest[:size]
-            rest = rest[size + 2 :]
-        elif rest[size : size + 1] == b"\n":
-            out += rest[:size]
-            rest = rest[size + 1 :]
+        if body[end : end + 2] == b"\r\n":
+            out += body[pos:end]
+            pos = end + 2
+        elif body[end : end + 1] == b"\n":
+            out += body[pos:end]
+            pos = end + 1
         else:
             return None
 
@@ -401,23 +454,23 @@ def parse_raw_request(
     data = decode_caido_raw(raw)
     head_bytes, body_bytes, sep_len = _split_head_body(data)
 
-    fl = _first_line(head_bytes)
-    parts = fl.split()
+    # split on bytes: only ASCII whitespace separates request-line tokens
+    parts = _first_line(head_bytes).split()
     if len(parts) < 2:
         # Do not echo the request line: it routinely carries secrets in the
         # query string (tokens, session ids). This message reaches stderr.
         raise ValueError("Unexpected request line format (expected method and target)")
 
-    method = parts[0]
-    _path = parts[1]  # includes query string as sent
-    http_version = parts[2] if len(parts) >= 3 else "HTTP/1.1"
+    method = _decode_header_bytes(parts[0])
+    _path = _decode_request_target(parts[1])  # includes query string as sent
+    http_version = _decode_header_bytes(parts[2]) if len(parts) >= 3 else "HTTP/1.1"
 
     headers = _parse_header_lines(head_bytes)
 
     scheme = "https" if is_tls else "http"
     try:
         port = int(port)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         port = 443 if is_tls else 80
 
     # only a real host string from the export is trusted; garbage
@@ -499,15 +552,18 @@ def parse_raw_response(raw: str, decode_budget: _DecodeBudget | None = None) -> 
     data = decode_caido_raw(raw)
     head_bytes, body_bytes, sep_len = _split_head_body(data)
 
-    fl = _first_line(head_bytes)
-    parts = fl.split(" ", 2)
+    parts = _first_line(head_bytes).split(b" ", 2)
     if len(parts) < 2:
         # Do not echo the raw status line (server-controlled reason phrase).
         raise ValueError("Unexpected status line format (expected version and status code)")
 
-    http_version = parts[0]
-    status = int(parts[1])
-    status_text = parts[2] if len(parts) > 2 else ""
+    http_version = _decode_header_bytes(parts[0])
+    try:
+        status = int(parts[1])
+    except ValueError:
+        # same rule: the offending token is server-controlled, never echoed
+        raise ValueError("Unexpected status line format (non-numeric status code)") from None
+    status_text = _decode_header_bytes(parts[2]) if len(parts) > 2 else ""
 
     headers = _parse_header_lines(head_bytes)
     cookies = _parse_response_cookies(headers)
@@ -579,7 +635,11 @@ def _coerce_duration_ms(value: Any) -> float:
             return 0
     else:
         return 0
-    if not math.isfinite(ms) or ms < 0:
+    try:
+        if not math.isfinite(ms) or ms < 0:
+            return 0
+    except OverflowError:
+        # an int too large for a float is not a plausible duration
         return 0
     return ms
 
@@ -611,26 +671,144 @@ def _same_source_and_output(input_path: Path, output_path: Path) -> bool:
         return False
 
 
-def caido_to_har(
-    input_path: Path, output_path: Path, max_decoded_mb: int | None = None
-) -> dict[str, int]:
-    if max_decoded_mb is None:
-        max_decoded_mb = _DEFAULT_MAX_DECODED_MB
-    if _same_source_and_output(input_path, output_path):
-        raise ValueError(
-            f"Output path ({output_path}) must differ from the input export "
-            f"({input_path}) — refusing to overwrite the source export."
-        )
+_STDIO = "-"
+
+
+def _is_stdio(path: Path) -> bool:
+    """True when the path is the conventional "-" (stdin / stdout)."""
+    return str(path) == _STDIO
+
+
+def _warn(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+def _load_export(input_path: Path) -> Any:
+    """Read and JSON-decode the export from a file, or stdin for "-"."""
     try:
         # utf-8-sig transparently accepts a UTF-8 BOM if one is present
+        if _is_stdio(input_path):
+            return json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
         with input_path.open("r", encoding="utf-8-sig") as f:
-            caido_data = json.load(f)
+            return json.load(f)
     except UnicodeDecodeError as e:
         raise ValueError(f"Input is not valid UTF-8 text: {e}") from e
     except json.JSONDecodeError as e:
         raise ValueError(f"Input is not valid JSON: {e}") from e
 
-    caido_data = _unwrap_export(caido_data)
+
+def _write_har(har: dict[str, Any], output_path: Path, compact: bool) -> None:
+    """Serialize the HAR to stdout ("-") or atomically to a file."""
+
+    def dump(stream: Any) -> None:
+        # allow_nan=False: NaN/Infinity are not JSON; never emit them
+        if compact:
+            json.dump(har, stream, separators=(",", ":"), allow_nan=False)
+        else:
+            json.dump(har, stream, indent=2, allow_nan=False)
+
+    if _is_stdio(output_path):
+        dump(sys.stdout)
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        return
+
+    if output_path.parent and not output_path.parent.exists():
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Atomic write: a crash mid-dump cannot leave a partial HAR on disk,
+    # and a failed run cannot clobber the previous output. The temp file
+    # gets a unique name so it can never collide with the input export or
+    # with an unrelated "<output>.tmp" sibling.
+    fd, tmp_name = tempfile.mkstemp(
+        dir=output_path.parent, prefix=output_path.name + ".", suffix=".tmp"
+    )
+    tmp_out = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            dump(f)
+        # mkstemp creates the file 0600; restore the usual umask-derived
+        # mode so the output is created like any other file
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(tmp_out, 0o666 & ~umask)
+        os.replace(tmp_out, output_path)
+    except BaseException:
+        tmp_out.unlink(missing_ok=True)
+        raise
+
+
+def _unanswered_response() -> dict[str, Any]:
+    """Placeholder HAR response for a request Caido holds no response for
+    (status 0, the same convention browsers use for failed requests)."""
+    return {
+        "status": 0,
+        "statusText": "",
+        "httpVersion": "",
+        "cookies": [],
+        "headers": [],
+        "content": {"size": 0, "mimeType": "x-unknown", "text": ""},
+        "redirectURL": "",
+        "headersSize": -1,
+        "bodySize": -1,
+    }
+
+
+def _matches_filters(
+    har_req: dict[str, Any],
+    har_resp: dict[str, Any],
+    hosts: Sequence[str],
+    statuses: Sequence[int],
+    methods: Sequence[str],
+) -> bool:
+    """True when the entry passes every active filter (filters AND together;
+    several values of one filter OR together)."""
+    if methods and har_req["method"].upper() not in {m.upper() for m in methods}:
+        return False
+    if statuses and har_resp["status"] not in statuses:
+        return False
+    if hosts:
+        try:
+            hostname = urlsplit(har_req["url"]).hostname or ""
+        except ValueError:
+            hostname = ""
+        if not any(fnmatchcase(hostname.lower(), pattern.lower()) for pattern in hosts):
+            return False
+    return True
+
+
+def caido_to_har(
+    input_path: Path,
+    output_path: Path,
+    max_decoded_mb: int | None = None,
+    *,
+    keep_unanswered: bool = False,
+    hosts: Sequence[str] = (),
+    statuses: Sequence[int] = (),
+    methods: Sequence[str] = (),
+    compact: bool = False,
+) -> dict[str, int]:
+    """Convert a Caido JSON export into a HAR 1.2 file.
+
+    A path of "-" means stdin (input) or stdout (output). With
+    keep_unanswered, requests without a response are kept with a status-0
+    placeholder response instead of being skipped. hosts (case-insensitive
+    globs), statuses, and methods subset the written entries.
+    """
+    if max_decoded_mb is None:
+        max_decoded_mb = _DEFAULT_MAX_DECODED_MB
+    to_stdout = _is_stdio(output_path)
+    if (
+        not to_stdout
+        and not _is_stdio(input_path)
+        and _same_source_and_output(input_path, output_path)
+    ):
+        raise ValueError(
+            f"Output path ({output_path}) must differ from the input export "
+            f"({input_path}) — refusing to overwrite the source export."
+        )
+
+    caido_data = _unwrap_export(_load_export(input_path))
     if not isinstance(caido_data, list):
         raise ValueError(
             "Input is not a Caido export: expected a JSON array of entries "
@@ -640,11 +818,13 @@ def caido_to_har(
     entries = []
     skipped_missing = 0
     skipped_error = 0
+    unanswered = 0
+    filtered = 0
     decode_budget = _DecodeBudget(max_decoded_mb * 1024 * 1024)
 
     for idx, item in enumerate(caido_data):
         if not isinstance(item, dict):
-            click.echo(f"[WARN] Skipping entry {idx}: not an object", err=True)
+            _warn(f"[WARN] Skipping entry {idx}: not an object")
             skipped_error += 1
             continue
 
@@ -663,7 +843,8 @@ def caido_to_har(
             is_tls = True
         try:
             port = int(item.get("port") or (443 if is_tls else 80))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: a non-finite float (JSON Infinity)
             port = 443 if is_tls else 80
         started = _to_iso_datetime(item.get("created_at"))
         req_created_at = item.get("created_at")
@@ -685,59 +866,77 @@ def caido_to_har(
 
         # Official Caido exports carry no duration; the request/response
         # created_at pair (epoch ms) yields the same measurement.
-        if not duration_ms and isinstance(req_created_at, (int, float)):
+        if (
+            not duration_ms
+            and isinstance(req_created_at, (int, float))
+            and not isinstance(req_created_at, bool)
+        ):
             resp_created_at = resp.get("created_at")
-            if isinstance(resp_created_at, (int, float)):
-                delta = resp_created_at - req_created_at
-                if delta > 0:
-                    duration_ms = delta
+            if isinstance(resp_created_at, (int, float)) and not isinstance(resp_created_at, bool):
+                # the coercion drops negative and non-finite deltas
+                # (Infinity/NaN timestamps), which are not valid JSON
+                duration_ms = _coerce_duration_ms(resp_created_at - req_created_at)
 
         entry_id = get_entry_id(item, idx)
 
-        if not raw_req or not raw_resp:
-            click.echo(
+        is_unanswered = bool(raw_req) and not raw_resp and keep_unanswered
+        if not is_unanswered and (not raw_req or not raw_resp):
+            _warn(
                 f"[WARN] Skipping entry {idx} (id={entry_id}): "
                 f"missing raw request or response "
-                f"(raw_req_present={bool(raw_req)}, raw_resp_present={bool(raw_resp)})",
-                err=True,
+                f"(raw_req_present={bool(raw_req)}, raw_resp_present={bool(raw_resp)})"
             )
             skipped_missing += 1
             continue
 
         try:
             har_req = parse_raw_request(raw_req, host, is_tls, port, path, decode_budget)
-            har_resp = parse_raw_response(raw_resp, decode_budget)
+            if is_unanswered:
+                har_resp = _unanswered_response()
+            else:
+                har_resp = parse_raw_response(raw_resp, decode_budget)
         except Exception as e:
             # Never echo the raw request/response line here: it can carry
             # secrets (query-string tokens, session ids). idx + id locate the
             # offending entry without logging captured traffic.
-            click.echo(
-                f"[WARN] Skipping entry {idx} (id={entry_id}): {e}",
-                err=True,
-            )
+            _warn(f"[WARN] Skipping entry {idx} (id={entry_id}): {e}")
             skipped_error += 1
             continue
 
-        timings = {"send": 0, "wait": duration_ms, "receive": 0}
+        if not _matches_filters(har_req, har_resp, hosts, statuses, methods):
+            filtered += 1
+            continue
+        if is_unanswered:
+            unanswered += 1
+            duration_ms = 0
 
-        entries.append(
-            {
-                "startedDateTime": started or "1970-01-01T00:00:00Z",
-                "time": sum(timings.values()),
-                "request": har_req,
-                "response": har_resp,
-                "cache": {},
-                "timings": timings,
-            }
+        timings = {"send": 0, "wait": duration_ms, "receive": 0}
+        entry: dict[str, Any] = {
+            "startedDateTime": started or "1970-01-01T00:00:00Z",
+            "time": sum(timings.values()),
+            "request": har_req,
+            "response": har_resp,
+            "cache": {},
+            "timings": timings,
+        }
+        # Custom "_"-prefixed fields (allowed by HAR 1.2) tie the entry back
+        # to its Caido row. Only real scalar metadata is copied.
+        caido_id = next(
+            (item[k] for k in ("id", "uuid", "request_id", "hash") if item.get(k)), None
         )
+        if isinstance(caido_id, (str, int)) and not isinstance(caido_id, bool):
+            entry["_caido_id"] = caido_id
+        source = item.get("source")
+        if isinstance(source, str) and source:
+            entry["_caido_source"] = source
+        entries.append(entry)
 
     if decode_budget.denied:
-        click.echo(
+        _warn(
             f"[WARN] Cumulative decompressed body data exceeded the "
             f"{max_decoded_mb} MiB cap (--max-decoded); "
             f"{decode_budget.denied} compressed body/bodies were kept as "
-            f"wire bytes.",
-            err=True,
+            f"wire bytes."
         )
 
     har = {
@@ -752,38 +951,34 @@ def caido_to_har(
     }
 
     total_skipped = skipped_missing + skipped_error
-    if not entries and total_skipped:
-        # A total conversion failure must not destroy a previously good
-        # HAR: nothing is written and the CLI reports failure.
-        return {
-            "written": 0,
-            "skipped_missing": skipped_missing,
-            "skipped_error": skipped_error,
-        }
-
-    if output_path.parent and not output_path.parent.exists():
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Atomic write: a crash mid-dump cannot leave a partial HAR on disk,
-    # and a failed run cannot clobber the previous output.
-    tmp_out = output_path.with_name(output_path.name + ".tmp")
-    try:
-        with tmp_out.open("w", encoding="utf-8") as f:
-            json.dump(har, f, indent=2)
-        os.replace(tmp_out, output_path)
-    except BaseException:
-        tmp_out.unlink(missing_ok=True)
-        raise
-
-    click.echo(f"Wrote {len(entries)} entries to {output_path}")
-    if total_skipped:
-        click.echo(
-            f"Skipped {total_skipped} entries "
-            f"(missing raw={skipped_missing}, parse errors={skipped_error})"
-        )
-
-    return {
+    summary = {
         "written": len(entries),
         "skipped_missing": skipped_missing,
         "skipped_error": skipped_error,
+        "unanswered": unanswered,
+        "filtered": filtered,
     }
+    if not entries and total_skipped:
+        # A total conversion failure must not destroy a previously good
+        # HAR: nothing is written and the CLI reports failure.
+        return summary
+
+    _write_har(har, output_path, compact)
+
+    # With the HAR on stdout the run summary moves to stderr so the
+    # stream stays valid JSON.
+    info = sys.stderr if to_stdout else sys.stdout
+    destination = "stdout" if to_stdout else str(output_path)
+    print(f"Wrote {len(entries)} entries to {destination}", file=info)
+    if unanswered:
+        print(f"Kept {unanswered} unanswered requests with a status-0 response", file=info)
+    if filtered:
+        print(f"Filtered out {filtered} entries (--host/--status/--method)", file=info)
+    if total_skipped:
+        print(
+            f"Skipped {total_skipped} entries "
+            f"(missing raw={skipped_missing}, parse errors={skipped_error})",
+            file=info,
+        )
+
+    return summary

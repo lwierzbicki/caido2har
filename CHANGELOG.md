@@ -4,6 +4,47 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11] - 2026-12-26
+
+Robustness fixes plus pipeline and filtering options. Output changes for
+existing users are listed under *Changed*.
+
+### Added
+- `-i -` reads the export from stdin and `-o -` writes the HAR to stdout; with
+  the HAR on stdout the run summary moves to stderr.
+- `--host GLOB`, `--status INT`, and `--method METHOD` filters (repeatable) to
+  subset the written entries. Filtered-out entries are not counted as skipped.
+- `--keep-unanswered` keeps requests that have no response, with a status-0
+  placeholder response, instead of skipping them.
+- `--compact` writes single-line JSON.
+- Each entry carries `_caido_id` and, when present, `_caido_source`.
+- `sameSite` on response cookies.
+- Python 3.14 in the CI matrix and classifiers.
+
+### Changed
+- Response cookie `expires` is now ISO 8601 (`2015-10-21T07:28:00.000Z`) as
+  HAR 1.2 requires, instead of the raw `Set-Cookie` date; unparseable dates
+  are omitted.
+- Header lines and reason phrases that are not valid UTF-8 are decoded as
+  Latin-1 instead of being replaced with `U+FFFD`; non-UTF-8 bytes in the
+  request target are percent-encoded in `request.url`.
+- The "No entries could be converted" error is written to stderr, not stdout.
+- `caido_to_har()` returns two more summary keys, `unanswered` and `filtered`.
+- `core.py` no longer imports `click` (stdlib-only conversion core).
+
+### Fixed
+- `-i x.har.tmp -o x.har` destroyed the input export: the atomic-write temp
+  file used the fixed name `<output>.tmp`. It now gets a unique name, so it
+  can no longer collide with the input or an unrelated sibling file.
+- `"port": Infinity` aborted the whole run with a traceback.
+- A `created_at` digit string longer than 4300 digits aborted the whole run.
+- A non-finite `response.created_at` wrote `"time": Infinity`, which is not
+  valid JSON; an oversized integer `duration` raised `OverflowError`. The
+  writer now refuses to emit `NaN`/`Infinity` at all.
+- De-chunking was quadratic in the number of chunks (32 MiB in 4 KiB chunks
+  took about 10 s; now linear).
+- A non-numeric status code was echoed in the skip warning.
+
 ## [0.10] - 2026-10-05
 
 Security and robustness fixes found in a post-migration audit. Conversion

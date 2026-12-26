@@ -213,3 +213,77 @@ class TestCli:
         # clean exit via ClickException, not an uncaught OSError traceback
         assert isinstance(result.exception, SystemExit)
         assert "Failed to write output HAR" in result.stderr
+
+    def test_total_failure_error_goes_to_stderr(self, tmp_path):
+        inp = self._write_input(tmp_path, self._all_bad_entries())
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")])
+        assert result.exit_code == 1
+        assert "No entries" in result.stderr
+        assert "No entries" not in result.stdout
+
+    def test_stdin_to_stdout(self):
+        entries = self._entries_with_one_bad()
+        result = CliRunner().invoke(cli, ["-i", "-", "-o", "-"], input=json.dumps(entries))
+        assert result.exit_code == 0
+        # stdout carries nothing but the HAR; status lines move to stderr
+        har = json.loads(result.stdout)
+        assert len(har["log"]["entries"]) == 1
+        assert "Wrote 1 entries" in result.stderr
+        assert "Skipped 1" in result.stderr
+
+    def test_stdout_total_failure_writes_nothing(self, tmp_path):
+        inp = self._write_input(tmp_path, self._all_bad_entries())
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", "-"])
+        assert result.exit_code == 1
+        assert result.stdout == ""
+
+    def test_filter_flags(self, tmp_path):
+        good = self._entries_with_one_bad()[0]
+        other = dict(good, id="g2", host="other.test")
+        inp = self._write_input(tmp_path, [good, other])
+        out = tmp_path / "out.har"
+        method = ["--method", "get"]
+        result = CliRunner().invoke(
+            cli,
+            [
+                "-i",
+                str(inp),
+                "-o",
+                str(out),
+                "--host",
+                "*.com",
+                "--status",
+                "200",
+                "--strict",
+                *method,
+            ],
+        )
+        # filtered entries are not "skipped": --strict stays exit 0
+        assert result.exit_code == 0
+        urls = [e["request"]["url"] for e in json.loads(out.read_text())["log"]["entries"]]
+        assert urls == ["https://example.com/search?q=hello&page=2"]
+        assert "Filtered out 1" in result.output
+
+    def test_compact_flag(self, tmp_path):
+        inp = self._write_input(tmp_path, self._entries_with_one_bad()[:1])
+        out = tmp_path / "out.har"
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(out), "--compact"])
+        assert result.exit_code == 0
+        assert "\n" not in out.read_text()
+
+    def test_keep_unanswered_flag(self, tmp_path):
+        good = self._entries_with_one_bad()[0]
+        pending = dict(good, id="p1", response=None)
+        inp = self._write_input(tmp_path, [good, pending])
+        out = tmp_path / "out.har"
+        result = CliRunner().invoke(
+            cli, ["-i", str(inp), "-o", str(out), "--keep-unanswered", "--strict"]
+        )
+        assert result.exit_code == 0
+        statuses = [e["response"]["status"] for e in json.loads(out.read_text())["log"]["entries"]]
+        assert statuses == [200, 0]
+
+    def test_help_lists_new_options(self):
+        result = CliRunner().invoke(cli, ["--help"])
+        for flag in ("--host", "--status", "--method", "--compact", "--keep-unanswered"):
+            assert flag in result.output

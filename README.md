@@ -36,18 +36,34 @@ Only runtime dependency is `click`.
 
 ```bash
 caido2har -i export.json -o output.har
+
+# pipeline use: read stdin, write the HAR to stdout (summary goes to stderr)
+cat export.json | caido2har -i - -o - --compact | jq '.log.entries | length'
+
+# subset: only failed API calls, keeping requests that never got a response
+caido2har -i export.json -o api-errors.har --host '*.api.example.com' --status 500 --status 0 --keep-unanswered
 ```
 
 | Flag | Description |
 |------|-------------|
-| `-i / --input` | Path to Caido JSON export |
-| `-o / --output` | Path to write the HAR file (must differ from the input — by path, symlink, or hardlink) |
+| `-i / --input` | Path to Caido JSON export; `-` reads stdin |
+| `-o / --output` | Path to write the HAR file (must differ from the input — by path, symlink, or hardlink); `-` writes to stdout and moves the run summary to stderr |
+| `--host GLOB` | Only write entries whose URL host matches the glob (case-insensitive, e.g. `*.example.com`). Repeatable |
+| `--status INT` | Only write entries with this response status code. Repeatable |
+| `--method METHOD` | Only write entries with this request method (case-insensitive). Repeatable |
+| `--keep-unanswered` | Keep requests that have no response, with a status-0 placeholder response, instead of skipping them |
+| `--compact` | Write single-line JSON instead of indented output |
 | `--max-decoded` | Cap on cumulative decompressed bytes (request and response bodies) for the whole run, in MiB (default 2048). Bodies beyond the cap keep their wire bytes; `0` disables decompression |
 | `--strict` | Exit with code 3 if any entries were skipped |
 | `--version` | Show the tool version and exit |
 
 Entries with missing or unparseable request/response blobs are skipped with a
-warning on stderr; all other entries are written normally. Exit codes: `0`
+warning on stderr; all other entries are written normally. With
+`--keep-unanswered`, a request whose response is missing is kept instead
+(`response.status` is `0`, `headersSize`/`bodySize` are `-1`) and does not
+count as skipped. Repeating one filter flag ORs its values; different filter
+flags AND together. Filters apply after parsing, and filtered-out entries are
+not "skipped" (they do not trigger `--strict`). Exit codes: `0`
 success (including a valid empty export), `1` invalid input, a refused
 in-place overwrite, or nothing converted at all (nothing is written in that
 case — an existing output file is left untouched), `2` CLI usage error
@@ -124,7 +140,15 @@ disk.
   unbracketed `::1` in URLs); non-string host metadata falls back to the
   `Host` header instead of being stringified into the URL
 - Parses `Cookie:` headers into `request.cookies` and `Set-Cookie:` headers into
-  `response.cookies` (`path`/`domain`/`expires`/`httpOnly`/`secure`)
+  `response.cookies` (`path`/`domain`/`expires`/`httpOnly`/`secure`/`sameSite`);
+  `Expires` dates are converted to ISO 8601 as HAR 1.2 requires
+- Header bytes are never replaced with `U+FFFD`: header lines and reason
+  phrases that are not valid UTF-8 are decoded as Latin-1 (one code point per
+  byte, so the original bytes are recoverable), and non-UTF-8 bytes in the
+  request target are percent-encoded in `request.url`
+- Each entry carries `_caido_id` (and `_caido_source` when present) so it can
+  be traced back to its Caido row — custom `_`-prefixed fields are permitted
+  by HAR 1.2
 - Joins obs-fold header continuation lines (RFC 7230 §3.2.4)
 - Populates `postData.mimeType` and `response.content.mimeType` from
   `Content-Type` (params like `;charset=` stripped)
@@ -195,7 +219,12 @@ make test       # or: pytest
 ## Known Limitations
 
 - The entire JSON export is loaded into memory — not suited to very large exports
-- No stdin/stdout support, filtering, or multi-file merge yet (see `TODO.md`)
+- No multi-file merge or CSV export input yet (see `TODO.md`)
+- A `Set-Cookie` `Expires` date that does not parse is omitted from the cookie
+  (the raw value is still present in `response.headers`); `Max-Age` is not
+  mapped, since HAR 1.2 has no field for it
+- A header line that is not valid UTF-8 is decoded as Latin-1 as a whole, so
+  a consumer cannot tell the two decodings apart from the HAR alone
 - `postData.encoding: "base64"` on binary request bodies is a non-standard
   extension (HAR 1.2 has no such field). Readers that ignore unknown fields
   will treat the base64 text as the literal body; byte-aware readers can
