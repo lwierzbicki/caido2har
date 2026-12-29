@@ -18,7 +18,13 @@ portable HAR anywhere Python runs.
 
 Requires Python 3.11+.
 
-As a package (puts a `caido2har` command on your PATH):
+From PyPI (puts a `caido2har` command on your PATH):
+
+```bash
+pipx install caido2har   # or: pip install caido2har
+```
+
+From a checkout:
 
 ```bash
 pip install .
@@ -235,6 +241,10 @@ make test       # or: pytest
   `Content-Encoding` headers plus strict validation of the actual bytes;
   behavior against live chunked or compressed exports should be verified
   against a running Caido instance
+
+## Philosophy
+
+caido2har is an opinionated, open-source (not open-contribution) project, so external pull requests and suggested code patches or implementations are not needed or accepted (pull requests are restricted to the maintainer). What genuinely helps is opening an [Issue](https://github.com/lwierzbicki/caido2har/issues) with clear bug reports and reproduction steps, test cases, real-world diagnostics (including `caido2har --version`, the Caido version, and a redacted export that reproduces the problem), or feature and design directions. Security problems go through [SECURITY.md](SECURITY.md) instead.
 
 ## Acknowledgments
 
