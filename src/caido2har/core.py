@@ -17,7 +17,7 @@ import sys
 import tempfile
 import zlib
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -77,6 +77,32 @@ def _to_iso_datetime(value: Any) -> str:
             return text[:-1] + "Z"
         return text
     return "1970-01-01T00:00:00Z"
+
+
+def _timestamp_to_datetime(value: Any) -> datetime | None:
+    """Caido's created_at as an aware UTC datetime, or None.
+
+    Accepts the shapes _to_iso_datetime does (epoch seconds/milliseconds
+    as a number or digit string, ISO 8601 strings; a timezone-naive string
+    is taken as UTC) but returns None instead of a placeholder date when
+    the value is missing or unusable: callers need a real instant or
+    nothing at all.
+    """
+    if isinstance(value, bool):  # before the int check: bool is an int subclass
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(value / 1000 if value > 1e12 else value, tz=UTC)
+        if isinstance(value, str):
+            text = value.strip()
+            if re.fullmatch(r"[0-9]{10,}", text):
+                return _timestamp_to_datetime(int(text))
+            return _as_utc(datetime.fromisoformat(text))
+    except (ValueError, OSError, OverflowError):
+        # garbage strings, out-of-range years, NaN, infinities, digit
+        # strings beyond the int conversion limit, platform overflows
+        return None
+    return None
 
 
 def decode_caido_raw(raw: str) -> bytes:
@@ -195,7 +221,69 @@ def _cookie_expires_iso(value: str) -> str | None:
         return None
 
 
-def _parse_response_cookies(headers: list[Header]) -> list[Header]:
+# HAR dates are four-digit-year ISO 8601, so this is the latest expiry a
+# cookie can carry; a Max-Age reaching past it is clamped here.
+_COOKIE_EXPIRES_MAX = datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC)
+# Seconds from year 1 to year 9999 fit in 12 digits: anything longer is past
+# the clamp whatever the reference time, and is never converted to an int.
+_MAX_AGE_MAX_DIGITS = 12
+
+
+def _as_utc(dt: datetime) -> datetime | None:
+    """Normalise to aware UTC (a naive datetime is taken as UTC); None when
+    the shift leaves the representable range."""
+    try:
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    except OverflowError:
+        return None
+
+
+def _http_date_to_datetime(value: str) -> datetime | None:
+    """HTTP `Date` header -> aware UTC datetime, or None when it does not parse."""
+    try:
+        return _as_utc(parsedate_to_datetime(value.strip()))
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+def _cookie_max_age_expires(value: str, reference: datetime) -> str | None:
+    """Set-Cookie Max-Age -> ISO 8601 expiry relative to `reference` (UTC).
+
+    Returns None when the value is not an integer per RFC 6265 5.2.2 (an
+    optional "-" followed by ASCII digits), so the attribute is ignored.
+    Zero and negative values mean "already expired" and yield the reference
+    time itself; values that would pass year 9999 are clamped to its last
+    second.
+    """
+    text = value.strip()
+    if not re.fullmatch(r"-?[0-9]+", text):
+        return None
+    digits = text.lstrip("-").lstrip("0")
+    if text.startswith("-") or not digits:
+        expires = reference
+    elif len(digits) > _MAX_AGE_MAX_DIGITS:
+        expires = _COOKIE_EXPIRES_MAX
+    else:
+        try:
+            expires = min(reference + timedelta(seconds=int(digits)), _COOKIE_EXPIRES_MAX)
+        except OverflowError:
+            expires = _COOKIE_EXPIRES_MAX
+    return expires.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def _parse_response_cookies(
+    headers: list[Header], reference_time: datetime | None = None
+) -> list[Header]:
+    """Parse Set-Cookie headers into HAR cookies.
+
+    Max-Age is folded into `expires` (HAR 1.2 has no field for it), relative
+    to the response `Date` header or, when that is absent or unparseable, to
+    `reference_time`. With neither, Max-Age is left unmapped: the expiry is
+    never derived from the wall clock.
+    """
+    received = _http_date_to_datetime(_get_header(headers, "date"))
+    if received is None and reference_time is not None:
+        received = _as_utc(reference_time)
     cookies = []
     for h in headers:
         if h["name"].lower() != "set-cookie":
@@ -207,6 +295,7 @@ def _parse_response_cookies(headers: list[Header]) -> list[Header]:
             cookie = {"name": name.strip(), "value": value.strip()}
         else:
             cookie = {"name": first, "value": ""}
+        max_age_expires: str | None = None
         for attr in parts[1:]:
             attr = attr.strip()
             lower = attr.lower()
@@ -226,6 +315,17 @@ def _parse_response_cookies(headers: list[Header]) -> list[Header]:
                     cookie["expires"] = expires
             elif lower.startswith("samesite="):
                 cookie["sameSite"] = attr[9:]
+            elif received is not None and "=" in attr:
+                attr_name, _, attr_value = attr.partition("=")
+                if attr_name.strip().lower() == "max-age":
+                    # an invalid Max-Age is ignored as if absent; among
+                    # valid ones the last wins
+                    max_age_expires = (
+                        _cookie_max_age_expires(attr_value, received) or max_age_expires
+                    )
+        if max_age_expires is not None:
+            # Max-Age takes precedence over Expires (RFC 6265 5.3)
+            cookie["expires"] = max_age_expires
         if "name" in cookie:
             cookies.append(cookie)
     return cookies
@@ -554,7 +654,17 @@ def parse_raw_request(
     return req
 
 
-def parse_raw_response(raw: str, decode_budget: _DecodeBudget | None = None) -> dict[str, Any]:
+def parse_raw_response(
+    raw: str,
+    decode_budget: _DecodeBudget | None = None,
+    reference_time: datetime | None = None,
+) -> dict[str, Any]:
+    """Parse a raw response into a HAR response object.
+
+    `reference_time` is when the response was received (a naive datetime
+    is taken as UTC); it anchors cookie Max-Age only when the response has
+    no parseable `Date` header.
+    """
     data = decode_caido_raw(raw)
     head_bytes, body_bytes, sep_len = _split_head_body(data)
 
@@ -572,7 +682,7 @@ def parse_raw_response(raw: str, decode_budget: _DecodeBudget | None = None) -> 
     status_text = _decode_header_bytes(parts[2]) if len(parts) > 2 else ""
 
     headers = _parse_header_lines(head_bytes)
-    cookies = _parse_response_cookies(headers)
+    cookies = _parse_response_cookies(headers, reference_time)
     mime_type = _get_mime_type(headers)
     redirect_url = _get_header(headers, "location")
 
@@ -900,7 +1010,13 @@ def caido_to_har(
             if is_unanswered:
                 har_resp = _unanswered_response()
             else:
-                har_resp = parse_raw_response(raw_resp, decode_budget)
+                # Fallback anchor for cookie Max-Age when the response has no
+                # Date header: when Caido recorded the response, else the
+                # request. Never the startedDateTime placeholder.
+                reference_time = _timestamp_to_datetime(
+                    resp.get("created_at")
+                ) or _timestamp_to_datetime(req_created_at)
+                har_resp = parse_raw_response(raw_resp, decode_budget, reference_time)
         except Exception as e:
             # Never echo the raw request/response line here: it can carry
             # secrets (query-string tokens, session ids). idx + id locate the

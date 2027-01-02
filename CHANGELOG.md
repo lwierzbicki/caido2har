@@ -6,12 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Response cookie `Max-Age` is folded into `expires` (HAR 1.2 has no field for it): the response `Date` header plus `Max-Age` seconds, in the same ISO 8601 form as converted `Expires` dates. Without a parseable `Date` header the anchor is the response's `created_at`, then the request's; with none of these `Max-Age` stays unmapped, and the conversion time is never used. Zero or negative values yield the anchor time itself, values reaching past year 9999 are clamped to `9999-12-31T23:59:59.000Z`, and a non-integer `Max-Age` is ignored (#5).
+- `parse_raw_response()` takes an optional `reference_time` (a `datetime`; naive values are taken as UTC), the `Max-Age` anchor for a response without a parseable `Date` header.
+
 ### Fixed
 - CONNECT entries now derive their URL scheme from the tunnel target rather
   than the client->proxy hop's `is_tls` flag: a CONNECT to port 443 over a
   cleartext hop correctly yields `https://` instead of `http://` (#2).
 
 ### Changed
+- A response cookie carrying both `Max-Age` and `Expires` now reports the `Max-Age`-derived `expires`, as RFC 6265 section 5.3 gives `Max-Age` precedence; previously the `Expires` date was reported.
 - Contributions are issues-only: `CONTRIBUTING.md` and the README Philosophy
   section replace the pull-request guide. The README documents installing from
   PyPI.

@@ -148,6 +148,7 @@ disk.
 - Parses `Cookie:` headers into `request.cookies` and `Set-Cookie:` headers into
   `response.cookies` (`path`/`domain`/`expires`/`httpOnly`/`secure`/`sameSite`);
   `Expires` dates are converted to ISO 8601 as HAR 1.2 requires
+- Folds `Set-Cookie` `Max-Age` into the cookie's `expires` (HAR 1.2 has no field for it): `expires` is the response `Date` header plus `Max-Age` seconds, and `Max-Age` wins over `Expires` when both are present (RFC 6265 section 5.3). Without a parseable `Date` header the anchor is the response's `created_at` from the export, then the request's `created_at`. A zero or negative `Max-Age` (already expired) yields the anchor time itself; a value reaching past year 9999 is clamped to `9999-12-31T23:59:59.000Z`
 - Header bytes are never replaced with `U+FFFD`: header lines and reason
   phrases that are not valid UTF-8 are decoded as Latin-1 (one code point per
   byte, so the original bytes are recoverable), and non-UTF-8 bytes in the
@@ -226,9 +227,8 @@ make test       # or: pytest
 
 - The entire JSON export is loaded into memory — not suited to very large exports
 - No multi-file merge or CSV export input yet (see `TODO.md`)
-- A `Set-Cookie` `Expires` date that does not parse is omitted from the cookie
-  (the raw value is still present in `response.headers`); `Max-Age` is not
-  mapped, since HAR 1.2 has no field for it
+- A `Set-Cookie` `Expires` date that does not parse is omitted from the cookie (the raw value is still present in `response.headers`)
+- `Set-Cookie` `Max-Age` is mapped only when there is a time to anchor it to: with no parseable `Date` header and no usable `created_at` on the response or request, it is left unmapped and any `Expires` attribute is used instead (the conversion time is never used). A `Max-Age` that is not an integer (optional `-`, then digits) is ignored the same way. When the anchor is the request's `created_at`, `expires` is early by the response latency; sub-second precision of a `created_at` anchor is dropped
 - A header line that is not valid UTF-8 is decoded as Latin-1 as a whole, so
   a consumer cannot tell the two decodings apart from the HAR alone
 - `postData.encoding: "base64"` on binary request bodies is a non-standard

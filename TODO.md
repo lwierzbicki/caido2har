@@ -7,7 +7,6 @@ Open items only. Shipped work is recorded in `CHANGELOG.md`.
 - **Multiple input files:** accept a glob or repeated `-i` and merge into a single HAR.
 - **CSV export input:** Caido can also export traffic as CSV; accept it in addition to JSON.
 - **Streaming conversion:** the whole export and the whole HAR are held in memory. Streaming the input array and writing entries incrementally would make very large exports practical.
-- **Cookie `Max-Age`:** not mapped, because HAR 1.2 has no field for it. It could be folded into `expires` relative to the response `Date` header.
 
 ## Needs a live Caido instance to settle
 
