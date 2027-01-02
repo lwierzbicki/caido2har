@@ -1,7 +1,6 @@
 # caido2har
 
-Convert a [Caido](https://caido.io/) proxy JSON export into a HAR (HTTP Archive
-1.2) file.
+Convert [Caido](https://caido.io/) proxy exports (JSON or CSV, one file or several merged) into a HAR (HTTP Archive 1.2) file.
 
 One small dependency. Point it at a Caido export (base64-encoded raw HTTP
 traffic) and it produces a standard HAR that browser DevTools, Burp Suite,
@@ -9,8 +8,8 @@ traffic) and it produces a standard HAR that browser DevTools, Burp Suite,
 
 ## Why
 
-Caido stores captured proxy traffic as base64-encoded HTTP blobs in its JSON
-export format, but most downstream tooling speaks HAR. `caido2har` bridges the
+Caido stores captured proxy traffic as base64-encoded HTTP blobs in its JSON and CSV
+export formats, but most downstream tooling speaks HAR. `caido2har` bridges the
 two offline — no running Caido instance — so an export can be turned into a
 portable HAR anywhere Python runs.
 
@@ -43,6 +42,13 @@ Only runtime dependency is `click`.
 ```bash
 caido2har -i export.json -o output.har
 
+# a CSV export works the same way (the format is detected from the content)
+caido2har -i export.csv -o output.har
+
+# merge several exports into one HAR: repeat -i, or quote a glob so caido2har expands it
+caido2har -i monday.json -i tuesday.csv -o week.har
+caido2har -i 'exports/*.json' -o all.har
+
 # pipeline use: read stdin, write the HAR to stdout (summary goes to stderr)
 cat export.json | caido2har -i - -o - --compact | jq '.log.entries | length'
 
@@ -52,8 +58,8 @@ caido2har -i export.json -o api-errors.har --host '*.api.example.com' --status 5
 
 | Flag | Description |
 |------|-------------|
-| `-i / --input` | Path to Caido JSON export; `-` reads stdin |
-| `-o / --output` | Path to write the HAR file (must differ from the input — by path, symlink, or hardlink); `-` writes to stdout and moves the run summary to stderr |
+| `-i / --input PATH` | Path to a Caido JSON or CSV export (format detected from the content). Repeatable: several inputs are merged into one HAR in the order given. A quoted glob pattern is expanded to the files it matches, sorted by path. `-` reads stdin (at most once) |
+| `-o / --output` | Path to write the HAR file (must differ from every input — by path, symlink, or hardlink); `-` writes to stdout and moves the run summary to stderr |
 | `--host GLOB` | Only write entries whose URL host matches the glob (case-insensitive, e.g. `*.example.com`). Repeatable |
 | `--status INT` | Only write entries with this response status code. Repeatable |
 | `--method METHOD` | Only write entries with this request method (case-insensitive). Repeatable |
@@ -76,11 +82,23 @@ case — an existing output file is left untouched), `2` CLI usage error
 (click's own convention: bad flags, missing options, out-of-range values),
 `3` `--strict` with skipped entries.
 
+### Multiple inputs
+
+- **Order:** entries are written in input order (the order of the `-i` options, with each glob's matches sorted by path), then in-file order. Nothing is sorted by timestamp.
+- **Globs:** a `-i` value that names an existing file is always taken literally, even when the name contains `*`, `?`, or `[`. Otherwise a value containing one of those characters is expanded by caido2har (`**` matches recursively; directories and, as in the shell, dot-files are not matched). A pattern that matches no file, a path that does not exist, a directory, and an unreadable file are usage errors (exit `2`), and nothing is converted.
+- **Duplicates:** nothing is de-duplicated. The same request exported into two files yields two entries, and a file listed twice (directly or through overlapping patterns) is converted twice, with a warning. `_caido_id` is only unique within one export.
+- **Whole-run options:** `--host`/`--status`/`--method`, `--keep-unanswered`, and the `--max-decoded` budget apply to the merged set as a whole (the budget is shared, not per file). `--strict` exits `3` when an entry of any input was skipped. The "nothing converted" exit `1` applies only when no entry of any input converted; a file whose entries all fail does not fail the run while another file contributes entries.
+- **Bad files:** an input that cannot be read, is not valid UTF-8, or is not a valid JSON/CSV export aborts the whole run with exit `1` and nothing is written (the message names the file when there are several). Only per-entry problems are soft failures.
+- **Warnings:** with several inputs, per-entry warnings name the file, e.g. `Skipping entry 3 of b.json (id=17): ...` (`<stdin>` for `-`), and the summary adds a `Merged N input files` line. With a single input the messages are unchanged.
+- **stdin:** `-` may be combined with files and is read at its position in the order, but can be given only once.
+
 ## Caido export format
 
-Caido exports a JSON array ("Export all / current rows" → "As JSON" from a
-traffic table). Each object contains base64-encoded raw HTTP traffic
-([official format reference](https://docs.caido.io/guides/exports_requests)):
+Caido exports a traffic table ("Export all / current rows") either "As JSON" or "As CSV"; both are accepted and carry the same fields ([official format reference](https://docs.caido.io/app/guides/exports_requests)).
+
+### JSON
+
+A JSON array. Each object contains base64-encoded raw HTTP traffic:
 
 ```json
 [
@@ -116,6 +134,21 @@ Notes:
 - Hand-made files using ISO 8601 `created_at` strings still work (a
   lowercase `z` suffix is normalized to `Z`; date-only and timezone-naive
   strings pass through as-is, being valid ISO 8601)
+
+### CSV
+
+A header row followed by one comma-separated row per request, as shown in the official format reference above (the sample there is vendored as `tests/fixtures/caido_official_export.csv` and converts to the same HAR entries as the JSON sample):
+
+```csv
+id,host,method,path,length,port,raw,is_tls,query,file_extension,source,alteration,edited,parent_id,created_at,response_id,response_status_code,response_raw,response_length,response_alteration,response_edited,response_parent_id,response_created_at
+1,www.example.com,GET,/,500,443,<base64 HTTP request>,true,,,intercept,none,false,,1755348935446,1489,200,<base64 HTTP response>,1615,none,false,,1755348935578
+```
+
+- The columns are the JSON fields flattened: the nested `response` object becomes the `response_*` columns. Each row is rebuilt into the JSON entry shape and goes through the same conversion.
+- `raw` and `response_raw` are the same base64 blobs as in JSON, so bodies stay byte-exact. Empty fields are nulls; `id`, `port`, `created_at` and the other numeric columns are read back as numbers and `is_tls`/`edited` as booleans.
+- Columns are matched by header name, not position, so the header row is required; only the `raw` column is mandatory. A row whose `response_*` columns are all empty is a request without a response.
+- Detection is by content, not file name: input starting with `[` or `{` is JSON; otherwise a first row containing a `raw` column is a CSV header. There is no format flag.
+- A row with the wrong number of fields is skipped with a warning like any other bad entry (entry numbers count data rows from 0, blank lines excluded); malformed CSV quoting fails the whole file.
 
 The resulting HAR can be loaded into browser DevTools, processed with `jq`, or
 piped into a HAR extractor such as
@@ -191,7 +224,9 @@ disk.
 - Populates `response.redirectURL` from `Location` headers
 - Unwraps wrapped input roots (`{"data": {"requests": {"nodes": [...]}}}`);
   invalid or non-array input fails with a clear message
-- Refuses to write over the input export — by path, symlink, or hardlink —
+- Reads Caido CSV exports as well as JSON (detected from the content), including `raw` fields larger than the `csv` module's default 128 KiB field limit
+- Merges several inputs (repeated `-i`, quoted globs, JSON and CSV mixed) into one HAR in a documented order, without de-duplication
+- Refuses to write over any input export — by path, symlink, or hardlink —
   and writes the output atomically (temp file + rename), so a crash cannot
   leave a partial HAR behind
 - A run that converts nothing writes no output at all and exits `1`, so a
@@ -225,8 +260,10 @@ make test       # or: pytest
 
 ## Known Limitations
 
-- The entire JSON export is loaded into memory — not suited to very large exports
-- No multi-file merge or CSV export input yet (see `TODO.md`)
+- Each export is loaded into memory whole (one input at a time) and so is the resulting HAR — not suited to very large exports
+- The CSV layout is taken from the sample in Caido's documentation, which has no field that needs quoting and no request without a response. Quoted fields are read per RFC 4180 and an unanswered request is assumed to have empty `response_*` columns; neither has been checked against a CSV exported from a running Caido instance
+- Merged entries are never de-duplicated or re-sorted by time, and the HAR does not record which input file an entry came from
+- A glob pattern given to `-i` is not tilde-expanded (`'~/exports/*.json'` does not match; leave the `~/` part unquoted)
 - A `Set-Cookie` `Expires` date that does not parse is omitted from the cookie (the raw value is still present in `response.headers`)
 - `Set-Cookie` `Max-Age` is mapped only when there is a time to anchor it to: with no parseable `Date` header and no usable `created_at` on the response or request, it is left unmapped and any `Expires` attribute is used instead (the conversion time is never used). A `Max-Age` that is not an integer (optional `-`, then digits) is ignored the same way. When the anchor is the request's `created_at`, `expires` is early by the response latency; sub-second precision of a `created_at` anchor is dropped
 - A header line that is not valid UTF-8 is decoded as Latin-1 as a whole, so
@@ -250,7 +287,7 @@ caido2har is an opinionated, open-source (not open-contribution) project, so ext
 
 - The [HAR 1.2 specification](http://www.softwareishard.com/blog/har-12-spec/)
   by Jan Odvárko — the output format this tool targets.
-- [Caido](https://caido.io/) — the source of the JSON export format that
+- [Caido](https://caido.io/) — the source of the JSON and CSV export formats that
   `caido2har` reads.
 
 ## License

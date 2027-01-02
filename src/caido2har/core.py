@@ -1,4 +1,5 @@
-"""Core logic for caido2har: parse Caido raw HTTP exports into HAR 1.2.
+"""Core logic for caido2har: parse Caido raw HTTP exports (JSON or CSV,
+one or several files) into HAR 1.2.
 
 No CLI argument parsing lives here — see cli.py. This module is stdlib-only:
 diagnostic warnings go to stderr and the run summary to stdout (or to stderr
@@ -9,6 +10,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+import csv
+import glob
+import io
 import json
 import math
 import os
@@ -16,7 +20,7 @@ import re
 import sys
 import tempfile
 import zlib
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from fnmatch import fnmatchcase
@@ -799,18 +803,217 @@ def _warn(message: str) -> None:
     print(message, file=sys.stderr)
 
 
-def _load_export(input_path: Path) -> Any:
-    """Read and JSON-decode the export from a file, or stdin for "-"."""
+def _input_label(path: Path) -> str:
+    """How an input is named in warnings and errors."""
+    return "<stdin>" if _is_stdio(path) else str(path)
+
+
+_GLOB_MAGIC = re.compile(r"[*?\[]")
+
+
+def _checked_input_file(value: str) -> Path:
+    """An existing path as an input file, or a ValueError saying why not."""
+    if os.path.isdir(value):
+        raise ValueError(f"File '{value}' is a directory.")
+    if not os.access(value, os.R_OK):
+        raise ValueError(f"File '{value}' is not readable.")
+    return Path(value)
+
+
+def expand_inputs(values: Sequence[str]) -> list[Path]:
+    """Resolve the -i values into the ordered list of input files.
+
+    Each value is, in this order of precedence: "-" (stdin, at most once);
+    an existing path, taken literally even when its name contains glob
+    characters; or a glob pattern ("*", "?", "[...]", recursive "**"),
+    expanded to the files it matches, sorted by path. The given order is
+    kept and nothing is de-duplicated. A value that names no file raises
+    ValueError.
+    """
+    paths: list[Path] = []
+    for value in values:
+        if value == _STDIO:
+            if any(_is_stdio(p) for p in paths):
+                raise ValueError("stdin (-) can be given as an input only once.")
+            paths.append(Path(_STDIO))
+        elif not value:
+            raise ValueError("Input path is empty.")
+        elif os.path.exists(value):
+            paths.append(_checked_input_file(value))
+        elif _GLOB_MAGIC.search(value):
+            matches = sorted(m for m in glob.glob(value, recursive=True) if os.path.isfile(m))
+            if not matches:
+                raise ValueError(
+                    f"Input pattern '{value}' matches no files "
+                    "(check the pattern, or pass the export paths explicitly)."
+                )
+            paths.extend(_checked_input_file(m) for m in matches)
+        else:
+            raise ValueError(f"File '{value}' does not exist.")
+    return paths
+
+
+def _read_input_text(input_path: Path) -> str:
+    """Read one export, from a file or stdin for "-", as text."""
+    try:
+        data = sys.stdin.buffer.read() if _is_stdio(input_path) else input_path.read_bytes()
+    except OSError as e:
+        raise ValueError(
+            f"Failed to read input {_input_label(input_path)}: {e.strerror or e}"
+        ) from e
     try:
         # utf-8-sig transparently accepts a UTF-8 BOM if one is present
-        if _is_stdio(input_path):
-            return json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
-        with input_path.open("r", encoding="utf-8-sig") as f:
-            return json.load(f)
+        return data.decode("utf-8-sig")
     except UnicodeDecodeError as e:
         raise ValueError(f"Input is not valid UTF-8 text: {e}") from e
+
+
+class _RowError:
+    """Stands in for a CSV row that cannot become an entry; the conversion
+    loop reports it as a skipped entry (a soft failure) with this reason."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+
+# Columns of the official Caido CSV export that are numbers / booleans in the
+# JSON export. They are converted back so both formats feed identical entries
+# to the conversion ("response_" is stripped from the name first).
+_CSV_INT_COLUMNS = frozenset({"id", "length", "port", "parent_id", "created_at", "status_code"})
+_CSV_BOOL_COLUMNS = frozenset({"is_tls", "edited"})
+_CSV_RESPONSE_PREFIX = "response_"
+# 18 digits always fit a signed 64-bit integer; anything longer stays text
+_CSV_INT_RE = re.compile(r"-?[0-9]{1,18}")
+
+
+def _csv_value(name: str, text: str) -> Any:
+    """One CSV field as the value the JSON export would carry: an empty
+    field is null, numeric and boolean columns regain their type, and
+    everything else (the base64 raw blobs included) stays verbatim text."""
+    if text == "":
+        return None
+    if name in _CSV_INT_COLUMNS and _CSV_INT_RE.fullmatch(text):
+        return int(text)
+    if name in _CSV_BOOL_COLUMNS and text in ("true", "false"):
+        return text == "true"
+    return text
+
+
+def _csv_row_to_item(names: Sequence[str], row: Sequence[str]) -> dict[str, Any]:
+    """Rebuild the JSON-export entry shape from a flat CSV row: the
+    response_* columns nest under "response", which is omitted when every
+    one of them is empty (a request without a response)."""
+    item: dict[str, Any] = {}
+    response: dict[str, Any] = {}
+    for name, text in zip(names, row, strict=True):
+        if name.startswith(_CSV_RESPONSE_PREFIX) and len(name) > len(_CSV_RESPONSE_PREFIX):
+            key = name[len(_CSV_RESPONSE_PREFIX) :]
+            response[key] = _csv_value(key, text)
+        else:
+            item[name] = _csv_value(name, text)
+    if any(value is not None for value in response.values()):
+        item["response"] = response
+    return item
+
+
+def _raise_csv_field_limit() -> int:
+    """Lift csv's 128 KiB per-field cap (raw blobs are routinely larger) and
+    return the previous limit so the caller can restore it."""
+    previous = csv.field_size_limit()
+    limit = sys.maxsize
+    while True:
+        try:
+            csv.field_size_limit(limit)
+        except OverflowError:  # platforms whose C long is narrower than ssize_t
+            limit //= 2
+        else:
+            return previous
+
+
+def _load_csv_rows(reader: Any, header: Sequence[str]) -> list[Any]:
+    """Entries from the data rows of a Caido CSV export (header consumed)."""
+    names = [name.strip() for name in header]
+    if len(set(names)) != len(names):
+        raise ValueError(
+            "Input is not a Caido CSV export: duplicate column name in the header row."
+        )
+    items: list[Any] = []
+    for row in reader:
+        if not row:  # blank line
+            continue
+        if len(row) != len(names):
+            # never echo the row: it is captured traffic
+            items.append(_RowError(f"CSV row has {len(row)} fields, expected {len(names)}"))
+            continue
+        items.append(_csv_row_to_item(names, row))
+    return items
+
+
+def _parse_export(text: str, input_path: Path) -> list[Any]:
+    """Decode one export into its list of entries.
+
+    The format is detected from the content: text starting with "[" or "{"
+    is JSON; otherwise a first row that carries a "raw" column is the header
+    of a Caido CSV export. Anything else is reported as invalid CSV when the
+    file is named *.csv and as invalid JSON otherwise.
+    """
+    if text.lstrip()[:1] not in ("[", "{"):
+        previous_limit = _raise_csv_field_limit()
+        try:
+            # strict: malformed quoting is an error, never a silent misparse
+            reader = csv.reader(io.StringIO(text, newline=""), strict=True)
+            try:
+                header = next((row for row in reader if row), None)
+            except csv.Error:
+                header = None
+            is_csv_name = input_path.suffix.lower() == ".csv"
+            if header is not None and "raw" in (name.strip() for name in header):
+                try:
+                    return _load_csv_rows(reader, header)
+                except csv.Error as e:
+                    # csv's messages describe the syntax problem and never
+                    # quote the field content
+                    raise ValueError(f"Input is not valid CSV (line {reader.line_num}): {e}") from e
+            if is_csv_name:
+                raise ValueError(
+                    "Input is not a Caido CSV export: the header row has no 'raw' "
+                    'column (expected Caido\'s "As CSV" export, header row included).'
+                )
+        finally:
+            csv.field_size_limit(previous_limit)
+    try:
+        data = _unwrap_export(json.loads(text))
     except json.JSONDecodeError as e:
         raise ValueError(f"Input is not valid JSON: {e}") from e
+    if not isinstance(data, list):
+        raise ValueError(
+            "Input is not a Caido export: expected a JSON array of entries "
+            f"(got {type(data).__name__})."
+        )
+    return data
+
+
+def _iter_items(inputs: Sequence[Path]) -> Iterator[tuple[int, str, Any]]:
+    """Yield (index in its file, origin, entry) for every entry of every
+    input, in input order then in-file order. Inputs are loaded one at a
+    time. origin is "" for a single input and " of <file>" for several, so
+    warnings name the file an entry came from. A file that cannot be read
+    or parsed raises ValueError (naming the file when there are several).
+    """
+    several = len(inputs) > 1
+    for input_path in inputs:
+        label = _input_label(input_path)
+        text = _read_input_text(input_path)
+        try:
+            items = _parse_export(text, input_path)
+        except ValueError as e:
+            if several:
+                raise ValueError(f"{label}: {e}") from e
+            raise
+        del text
+        origin = f" of {label}" if several else ""
+        for idx, item in enumerate(items):
+            yield idx, origin, item
 
 
 def _write_har(har: dict[str, Any], output_path: Path, compact: bool) -> None:
@@ -894,7 +1097,7 @@ def _matches_filters(
 
 
 def caido_to_har(
-    input_path: Path,
+    input_path: Path | Sequence[Path],
     output_path: Path,
     max_decoded_mb: int | None = None,
     *,
@@ -904,32 +1107,43 @@ def caido_to_har(
     methods: Sequence[str] = (),
     compact: bool = False,
 ) -> dict[str, int]:
-    """Convert a Caido JSON export into a HAR 1.2 file.
+    """Convert one or several Caido exports (JSON or CSV) into one HAR 1.2 file.
 
-    A path of "-" means stdin (input) or stdout (output). With
-    keep_unanswered, requests without a response are kept with a status-0
-    placeholder response instead of being skipped. hosts (case-insensitive
-    globs), statuses, and methods subset the written entries.
+    input_path is a single path or a sequence of paths; several inputs are
+    merged in the given order, then in-file order, and nothing is
+    de-duplicated. The decode budget, the filters, and keep_unanswered apply
+    to the merged set as a whole. A path of "-" means stdin (input) or
+    stdout (output). With keep_unanswered, requests without a response are
+    kept with a status-0 placeholder response instead of being skipped.
+    hosts (case-insensitive globs), statuses, and methods subset the written
+    entries. An input that cannot be read or parsed raises ValueError and
+    nothing is written.
     """
     if max_decoded_mb is None:
         max_decoded_mb = _DEFAULT_MAX_DECODED_MB
+    # a lone str is tolerated too: iterating it would yield characters
+    inputs = [Path(input_path)] if isinstance(input_path, (str, Path)) else list(input_path)
+    if not inputs:
+        raise ValueError("No input files given.")
     to_stdout = _is_stdio(output_path)
-    if (
-        not to_stdout
-        and not _is_stdio(input_path)
-        and _same_source_and_output(input_path, output_path)
-    ):
-        raise ValueError(
-            f"Output path ({output_path}) must differ from the input export "
-            f"({input_path}) — refusing to overwrite the source export."
-        )
-
-    caido_data = _unwrap_export(_load_export(input_path))
-    if not isinstance(caido_data, list):
-        raise ValueError(
-            "Input is not a Caido export: expected a JSON array of entries "
-            f"(got {type(caido_data).__name__})."
-        )
+    seen: set[Path] = set()
+    warned: set[Path] = set()
+    for candidate in inputs:
+        if _is_stdio(candidate):
+            continue
+        if not to_stdout and _same_source_and_output(candidate, output_path):
+            raise ValueError(
+                f"Output path ({output_path}) must differ from the input export "
+                f"({candidate}) — refusing to overwrite the source export."
+            )
+        resolved = candidate.resolve()
+        if resolved in seen and resolved not in warned:
+            warned.add(resolved)
+            _warn(
+                f"[WARN] Input {candidate} is listed more than once; its entries "
+                "are converted once per listing (nothing is de-duplicated)"
+            )
+        seen.add(resolved)
 
     entries = []
     skipped_missing = 0
@@ -938,9 +1152,13 @@ def caido_to_har(
     filtered = 0
     decode_budget = _DecodeBudget(max_decoded_mb * 1024 * 1024)
 
-    for idx, item in enumerate(caido_data):
+    for idx, origin, item in _iter_items(inputs):
+        if isinstance(item, _RowError):
+            _warn(f"[WARN] Skipping entry {idx}{origin}: {item.reason}")
+            skipped_error += 1
+            continue
         if not isinstance(item, dict):
-            _warn(f"[WARN] Skipping entry {idx}: not an object")
+            _warn(f"[WARN] Skipping entry {idx}{origin}: not an object")
             skipped_error += 1
             continue
 
@@ -998,7 +1216,7 @@ def caido_to_har(
         is_unanswered = bool(raw_req) and not raw_resp and keep_unanswered
         if not is_unanswered and (not raw_req or not raw_resp):
             _warn(
-                f"[WARN] Skipping entry {idx} (id={entry_id}): "
+                f"[WARN] Skipping entry {idx}{origin} (id={entry_id}): "
                 f"missing raw request or response "
                 f"(raw_req_present={bool(raw_req)}, raw_resp_present={bool(raw_resp)})"
             )
@@ -1019,9 +1237,10 @@ def caido_to_har(
                 har_resp = parse_raw_response(raw_resp, decode_budget, reference_time)
         except Exception as e:
             # Never echo the raw request/response line here: it can carry
-            # secrets (query-string tokens, session ids). idx + id locate the
-            # offending entry without logging captured traffic.
-            _warn(f"[WARN] Skipping entry {idx} (id={entry_id}): {e}")
+            # secrets (query-string tokens, session ids). idx + id (+ the
+            # input file, when there are several) locate the offending entry
+            # without logging captured traffic.
+            _warn(f"[WARN] Skipping entry {idx}{origin} (id={entry_id}): {e}")
             skipped_error += 1
             continue
 
@@ -1092,6 +1311,8 @@ def caido_to_har(
     info = sys.stderr if to_stdout else sys.stdout
     destination = "stdout" if to_stdout else str(output_path)
     print(f"Wrote {len(entries)} entries to {destination}", file=info)
+    if len(inputs) > 1:
+        print(f"Merged {len(inputs)} input files", file=info)
     if unanswered:
         print(f"Kept {unanswered} unanswered requests with a status-0 response", file=info)
     if filtered:

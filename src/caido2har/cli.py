@@ -7,7 +7,18 @@ from pathlib import Path
 
 import click
 
-from .core import _DEFAULT_MAX_DECODED_MB, __version__, caido_to_har
+from .core import _DEFAULT_MAX_DECODED_MB, __version__, caido_to_har, expand_inputs
+
+
+def _expand_inputs(
+    ctx: click.Context, param: click.Parameter, value: tuple[str, ...]
+) -> tuple[Path, ...]:
+    """Option callback: resolve the -i values (paths, globs, "-") in core."""
+    try:
+        return tuple(expand_inputs(value))
+    except ValueError as e:
+        # a usage error (exit 2), as for any other invalid option value
+        raise click.BadParameter(str(e)) from e
 
 
 @click.command()
@@ -15,10 +26,16 @@ from .core import _DEFAULT_MAX_DECODED_MB, __version__, caido_to_har
 @click.option(
     "-i",
     "--input",
-    "input_path",
-    type=click.Path(exists=True, dir_okay=False, readable=True, allow_dash=True, path_type=Path),
+    "input_paths",
+    metavar="PATH",
+    multiple=True,
     required=True,
-    help="Path to Caido JSON export (input). Use - for stdin.",
+    callback=_expand_inputs,
+    help="Path to a Caido JSON or CSV export (input); the format is detected "
+    "from the content. Repeatable: several inputs are merged into one HAR in "
+    "the order given. A quoted glob pattern (e.g. 'exports/*.json') is "
+    "expanded to the files it matches, sorted by path. Use - for stdin (at "
+    "most once).",
 )
 @click.option(
     "-o",
@@ -80,7 +97,7 @@ from .core import _DEFAULT_MAX_DECODED_MB, __version__, caido_to_har
     help="Write single-line JSON instead of indented output (smaller files).",
 )
 def cli(
-    input_path: Path,
+    input_paths: tuple[Path, ...],
     output_path: Path,
     strict: bool,
     max_decoded_mb: int,
@@ -90,10 +107,10 @@ def cli(
     keep_unanswered: bool,
     compact: bool,
 ) -> None:
-    """Convert Caido JSON export to HAR file."""
+    """Convert Caido JSON or CSV exports to one HAR file."""
     try:
         summary = caido_to_har(
-            input_path,
+            input_paths,
             output_path,
             max_decoded_mb,
             keep_unanswered=keep_unanswered,

@@ -287,3 +287,205 @@ class TestCli:
         result = CliRunner().invoke(cli, ["--help"])
         for flag in ("--host", "--status", "--method", "--compact", "--keep-unanswered"):
             assert flag in result.output
+
+
+class TestCliInputs:
+    """Repeated -i, glob expansion, and CSV exports, end to end."""
+
+    CSV_HEADER = (
+        "id,host,method,path,length,port,raw,is_tls,query,file_extension,source,"
+        "alteration,edited,parent_id,created_at,response_id,response_status_code,"
+        "response_raw,response_length,response_alteration,response_edited,"
+        "response_parent_id,response_created_at"
+    )
+
+    def _entry(self, id_, path="/"):
+        req = f"GET {path} HTTP/1.1\r\nHost: example.com\r\n\r\n".encode()
+        return {
+            "id": id_,
+            "host": "example.com",
+            "port": 443,
+            "is_tls": True,
+            "created_at": 1755348935446,
+            "raw": b64(req),
+            "response": {"raw": b64(RESP_BYTES), "created_at": 1755348935578},
+        }
+
+    def _json(self, path, entries):
+        path.write_text(json.dumps(entries))
+        return path
+
+    def _csv(self, path, id_, url_path="/csv"):
+        req = f"GET {url_path} HTTP/1.1\r\nHost: example.com\r\n\r\n".encode()
+        row = (
+            f"{id_},example.com,GET,{url_path},40,443,{b64(req)},true,,,intercept,none,false,,"
+            f"1755348935446,9,200,{b64(RESP_BYTES)},90,none,false,,1755348935578"
+        )
+        path.write_text(self.CSV_HEADER + "\n" + row + "\n")
+        return path
+
+    def _urls(self, out):
+        return [e["request"]["url"] for e in json.loads(out.read_text())["log"]["entries"]]
+
+    def test_repeated_input_merges_in_order(self, tmp_path):
+        b = self._json(tmp_path / "b.json", [self._entry(1, "/b1"), self._entry(2, "/b2")])
+        a = self._json(tmp_path / "a.json", [self._entry(1, "/a1")])
+        out = tmp_path / "out.har"
+        result = CliRunner().invoke(cli, ["-i", str(b), "-i", str(a), "-o", str(out)])
+        assert result.exit_code == 0, result.output
+        assert self._urls(out) == [
+            "https://example.com/b1",
+            "https://example.com/b2",
+            "https://example.com/a1",
+        ]
+        assert "Wrote 3 entries" in result.output
+        assert "Merged 2 input files" in result.output
+
+    def test_quoted_glob_is_expanded_sorted(self, tmp_path):
+        self._json(tmp_path / "part2.json", [self._entry(2, "/two")])
+        self._json(tmp_path / "part1.json", [self._entry(1, "/one")])
+        out = tmp_path / "out.har"
+        result = CliRunner().invoke(cli, ["-i", str(tmp_path / "part*.json"), "-o", str(out)])
+        assert result.exit_code == 0, result.output
+        assert self._urls(out) == ["https://example.com/one", "https://example.com/two"]
+
+    def test_glob_matching_nothing_is_a_usage_error(self, tmp_path):
+        out = tmp_path / "out.har"
+        result = CliRunner().invoke(cli, ["-i", str(tmp_path / "*.json"), "-o", str(out)])
+        assert result.exit_code == 2
+        assert "matches no files" in result.output
+        assert not out.exists()
+
+    def test_missing_input_file_is_still_a_usage_error(self, tmp_path):
+        result = CliRunner().invoke(
+            cli, ["-i", str(tmp_path / "nope.json"), "-o", str(tmp_path / "out.har")]
+        )
+        assert result.exit_code == 2
+        assert "Invalid value for '-i' / '--input'" in result.output
+        assert "does not exist" in result.output
+
+    def test_directory_input_is_still_a_usage_error(self, tmp_path):
+        result = CliRunner().invoke(cli, ["-i", str(tmp_path), "-o", str(tmp_path / "out.har")])
+        assert result.exit_code == 2
+        assert "is a directory" in result.output
+
+    def test_literal_path_with_glob_characters(self, tmp_path):
+        inp = self._json(tmp_path / "export[1].json", [self._entry(1, "/literal")])
+        out = tmp_path / "out.har"
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(out)])
+        assert result.exit_code == 0, result.output
+        assert self._urls(out) == ["https://example.com/literal"]
+
+    def test_invalid_file_among_several_exits_one_and_names_it(self, tmp_path):
+        good = self._json(tmp_path / "good.json", [self._entry(1)])
+        bad = tmp_path / "bad.json"
+        bad.write_text("{oops")
+        out = tmp_path / "out.har"
+        result = CliRunner().invoke(cli, ["-i", str(good), "-i", str(bad), "-o", str(out)])
+        assert result.exit_code == 1
+        assert str(bad) in result.output
+        assert "not valid JSON" in result.output
+        assert not out.exists()
+
+    def test_skip_warning_names_the_file_and_strict_exits_three(self, tmp_path):
+        good = self._json(tmp_path / "good.json", [self._entry(1)])
+        mixed = self._json(
+            tmp_path / "mixed.json", [self._entry(2), dict(self._entry("b1"), raw="!!!")]
+        )
+        out = tmp_path / "out.har"
+        args = ["-i", str(good), "-i", str(mixed), "-o", str(out)]
+        result = CliRunner().invoke(cli, args)
+        assert result.exit_code == 0
+        assert f"Skipping entry 1 of {mixed} (id=b1)" in result.output
+        assert "Skipped 1 entries" in result.output
+        assert CliRunner().invoke(cli, [*args, "--strict"]).exit_code == 3
+
+    def test_all_entries_of_all_files_bad_exits_one(self, tmp_path):
+        a = self._json(tmp_path / "a.json", [dict(self._entry(1), raw="!!!")])
+        b = self._json(tmp_path / "b.json", [dict(self._entry(2), raw="!!!")])
+        out = tmp_path / "out.har"
+        result = CliRunner().invoke(cli, ["-i", str(a), "-i", str(b), "-o", str(out)])
+        assert result.exit_code == 1
+        assert "No entries could be converted" in result.output
+        assert not out.exists()
+
+    def test_stdin_combined_with_a_file(self, tmp_path):
+        a = self._json(tmp_path / "a.json", [self._entry(1, "/file")])
+        out = tmp_path / "out.har"
+        result = CliRunner().invoke(
+            cli,
+            ["-i", str(a), "-i", "-", "-o", str(out)],
+            input=json.dumps([self._entry(2, "/stdin")]),
+        )
+        assert result.exit_code == 0, result.output
+        assert self._urls(out) == ["https://example.com/file", "https://example.com/stdin"]
+
+    def test_stdin_twice_is_a_usage_error(self, tmp_path):
+        result = CliRunner().invoke(
+            cli, ["-i", "-", "-i", "-", "-o", str(tmp_path / "out.har")], input="[]"
+        )
+        assert result.exit_code == 2
+        assert "only once" in result.output
+
+    def test_filters_apply_to_the_merged_set(self, tmp_path):
+        a = self._json(tmp_path / "a.json", [self._entry(1, "/a")])
+        b = self._json(tmp_path / "b.json", [dict(self._entry(2, "/b"), host="other.test")])
+        b_entry = json.loads(b.read_text())[0]
+        b_entry["raw"] = b64(b"POST /b HTTP/1.1\r\nHost: other.test\r\n\r\n")
+        self._json(b, [b_entry])
+        out = tmp_path / "out.har"
+        result = CliRunner().invoke(
+            cli, ["-i", str(a), "-i", str(b), "-o", str(out), "--method", "post"]
+        )
+        assert result.exit_code == 0, result.output
+        assert self._urls(out) == ["https://other.test/b"]
+        assert "Filtered out 1" in result.output
+
+    def test_csv_input(self, tmp_path):
+        inp = self._csv(tmp_path / "export.csv", 7)
+        out = tmp_path / "out.har"
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(out)])
+        assert result.exit_code == 0, result.output
+        (e,) = json.loads(out.read_text())["log"]["entries"]
+        assert e["request"]["url"] == "https://example.com/csv"
+        assert e["_caido_id"] == 7
+        assert e["response"]["content"]["text"] == "<html>hello</html>"
+        assert e["time"] == 132
+
+    def test_csv_from_stdin_to_stdout(self, tmp_path):
+        inp = self._csv(tmp_path / "export.csv", 7)
+        result = CliRunner().invoke(cli, ["-i", "-", "-o", "-"], input=inp.read_text())
+        assert result.exit_code == 0
+        assert '"url": "https://example.com/csv"' in result.output
+
+    def test_csv_and_json_merge(self, tmp_path):
+        j = self._json(tmp_path / "a.json", [self._entry(1, "/json")])
+        c = self._csv(tmp_path / "b.csv", 2)
+        out = tmp_path / "out.har"
+        result = CliRunner().invoke(cli, ["-i", str(tmp_path / "*.*"), "-o", str(out)])
+        assert result.exit_code == 0, result.output
+        assert j.exists() and c.exists()
+        assert self._urls(out) == ["https://example.com/json", "https://example.com/csv"]
+
+    def test_official_csv_fixture_converts(self, tmp_path):
+        fixture = os.path.join(os.path.dirname(__file__), "..", "fixtures")
+        out = tmp_path / "out.har"
+        result = CliRunner().invoke(
+            cli, ["-i", os.path.join(fixture, "caido_official_export.csv"), "-o", str(out)]
+        )
+        assert result.exit_code == 0, result.output
+        assert "Wrote 3 entries" in result.output
+
+    def test_bad_csv_exits_one(self, tmp_path):
+        inp = tmp_path / "export.csv"
+        inp.write_text("id,host\n1,example.com\n")
+        result = CliRunner().invoke(cli, ["-i", str(inp), "-o", str(tmp_path / "out.har")])
+        assert result.exit_code == 1
+        assert "no 'raw' column" in result.output
+
+    def test_help_documents_multiple_inputs_and_csv(self):
+        result = CliRunner().invoke(cli, ["--help"])
+        text = " ".join(result.output.split())
+        assert "Repeatable" in text
+        assert "CSV" in text
+        assert "glob" in text
