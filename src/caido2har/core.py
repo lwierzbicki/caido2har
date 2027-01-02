@@ -487,7 +487,13 @@ def parse_raw_request(
         conn_host, conn_port = _split_authority(_path)
         if conn_port is not None:
             port = conn_port
-        url = _build_url(scheme, conn_host, port, "/")
+        # The scheme must describe the tunnel target, not the client->proxy
+        # hop: is_tls can be False on a cleartext hop whose CONNECT target is
+        # TLS, which would wrongly yield http. Treat the target as TLS when
+        # its port is the HTTPS default (443), keeping is_tls as a fallback
+        # for TLS tunnels on non-standard ports. (issue #2)
+        connect_scheme = "https" if (is_tls or port == 443) else "http"
+        url = _build_url(connect_scheme, conn_host, port, "/")
     else:
         # Prefer _path from the request line (carries query string); fall
         # back to Caido's path field or "/" only for wildcard requests.

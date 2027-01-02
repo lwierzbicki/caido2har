@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- CONNECT entries now derive their URL scheme from the tunnel target rather
+  than the client->proxy hop's `is_tls` flag: a CONNECT to port 443 over a
+  cleartext hop correctly yields `https://` instead of `http://` (#2).
+
 ### Changed
 - Contributions are issues-only: `CONTRIBUTING.md` and the README Philosophy
   section replace the pull-request guide. The README documents installing from
