@@ -307,6 +307,14 @@ class TestParseRawRequest:
         req = parse_raw_request(b64(raw), "proxy.example.com", False, 8080, "/")
         assert req["url"] == "http://[::1]:8443/"
 
+    # Regression (issue #2): the client->proxy hop is cleartext (is_tls False)
+    # but the CONNECT tunnel target is TLS (port 443). The URL scheme must
+    # reflect the tunnel target, not the client-hop TLS flag.
+    def test_connect_tls_target_over_cleartext_hop(self):
+        raw = b"CONNECT secure.example.com:443 HTTP/1.1\r\nHost: secure.example.com:443\r\n\r\n"
+        req = parse_raw_request(b64(raw), "proxy.example.com", False, 8080, "/")
+        assert req["url"] == "https://secure.example.com/"
+
     # Host-header port must not produce a double :port in the URL
     def test_host_header_with_port_no_double_port(self):
         raw = b"GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n"
@@ -947,6 +955,14 @@ class TestCaidoToHar:
         e = self._entry(raw=b64(raw), host="proxy.example.com", port=8080, is_tls=False)
         har = self._run(tmp_path, [e])
         assert har["log"]["entries"][0]["request"]["url"] == "http://internal.host:8443/"
+
+    # Regression (issue #2): a CONNECT to a TLS target (port 443) exported on a
+    # cleartext client->proxy hop (is_tls False) must emit an https URL.
+    def test_connect_tls_target_over_cleartext_hop_end_to_end(self, tmp_path):
+        raw = b"CONNECT secure.example.com:443 HTTP/1.1\r\nHost: secure.example.com:443\r\n\r\n"
+        e = self._entry(raw=b64(raw), host="proxy.example.com", port=8080, is_tls=False)
+        har = self._run(tmp_path, [e])
+        assert har["log"]["entries"][0]["request"]["url"] == "https://secure.example.com/"
 
     # Cumulative decode budget: per-body caps alone let many small bombs
     # accumulate in memory; a run-total cap keeps later bodies as wire bytes
